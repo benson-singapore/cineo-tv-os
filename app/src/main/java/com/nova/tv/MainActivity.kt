@@ -26,6 +26,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Theaters
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.lifecycleScope
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.Image
@@ -99,7 +101,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { NovaHome(videoRepository, hubSyncEngine, orbitRepository, onExit = { finish() }) }
+        setContent { NovaHome(videoRepository, tmdbSettings, hubSyncEngine, orbitRepository, lifecycle, onExit = { finish() }) }
         lifecycleScope.launch { hubSyncEngine.pullAndApply(SyncTrigger.LAUNCH_PULL) }
     }
 
@@ -179,7 +181,14 @@ private fun ExitChoiceButton(
 
 @Composable
 @OptIn(ExperimentalTvMaterial3Api::class)
-private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEngine, orbitRepository: OrbitPluginRepository, onExit: () -> Unit) {
+private fun NovaHome(
+    videoRepository: MacCmsRepository,
+    tmdbSettings: TmdbSettingsStore,
+    hubSyncEngine: HubSyncEngine,
+    orbitRepository: OrbitPluginRepository,
+    lifecycle: Lifecycle,
+    onExit: () -> Unit,
+) {
     val context = LocalContext.current
     var update by remember { mutableStateOf<ReleaseUpdate?>(null) }
     var updateCheckFailed by remember { mutableStateOf(false) }
@@ -193,8 +202,7 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
     }
     val orbitHistory = remember(context) { OrbitWatchHistory(context) }
     val menuPreferences = remember(context) { NavigationMenuPreferences(context.applicationContext) }
-    val tmdbSettings = remember(context) { TmdbSettingsStore(context.applicationContext) }
-    val tmdbRepository = remember(tmdbSettings) { TmdbMetadataRepository(tmdbSettings) }
+    val tmdbRepository = remember(tmdbSettings, videoRepository) { TmdbMetadataRepository(tmdbSettings, watchHistory = videoRepository::watchHistory) }
     var menuSettings by remember { mutableStateOf(menuPreferences.load()) }
     val visibleDestinations = remember(menuSettings) {
         menuSettings.order
@@ -203,6 +211,38 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
     }
     var section by remember { mutableStateOf("首页") }
     var orbitUnlockRevision by remember { mutableIntStateOf(0) }
+    val orbitSettings = orbitRepository.localSettings
+    var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
+    DisposableEffect(lifecycle, orbitSettings) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    foreground = true
+                    orbitUnlockRevision++
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    foreground = false
+                    orbitSettings.leaveOrbit()
+                }
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            orbitSettings.leaveOrbit()
+        }
+    }
+    val orbitAccessGranted = if (section == "Orbit") {
+        orbitUnlockRevision
+        orbitSettings.enabled && orbitSettings.unlocked()
+    } else {
+        false
+    }
+    SideEffect {
+        if (foreground && orbitAccessGranted) orbitSettings.enterOrbit()
+        else orbitSettings.leaveOrbit()
+    }
     val sectionNavigationDestination = remember(section, visibleDestinations) {
         if (section == "配置") null
         else visibleDestinations.firstOrNull { it.section == section } ?: visibleDestinations.firstOrNull()
@@ -227,6 +267,19 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
     var playbackEpisodes by remember { mutableStateOf<List<PlaybackEpisode>>(emptyList()) }
     var playbackStartPositionMs by remember { mutableLongStateOf(0L) }
     val playbackScope = rememberCoroutineScope()
+    val orbitPlaybackLocked = foreground && section == "Orbit" && playbackEpisode != null && !orbitAccessGranted
+
+    fun closePlayback() {
+        playbackEpisode = null
+        playbackVideo = null
+        playbackEpisodes = emptyList()
+        playbackStartPositionMs = 0L
+        contentRevision++
+    }
+
+    LaunchedEffect(orbitPlaybackLocked) {
+        if (orbitPlaybackLocked) closePlayback()
+    }
 
     fun loadPlaybackEpisodes(video: RemoteVideo, lineName: String, currentEpisode: PlaybackEpisode) {
         playbackScope.launch {
@@ -315,8 +368,10 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
                 section == "首页" -> homeContentEntryFocus
                 else -> sectionNavigationFocus
             }
-            val returned = runCatching { playbackReturnFocusRequester?.requestFocus() == true }.getOrDefault(false)
-            if (!returned) runCatching { fallbackRequester.requestFocus() }
+            if (section != "Orbit" || orbitAccessGranted) {
+                val returned = runCatching { playbackReturnFocusRequester?.requestFocus() == true }.getOrDefault(false)
+                if (!returned) runCatching { fallbackRequester.requestFocus() }
+            }
             playbackReturnFocusRequester = null
         }
     }
@@ -329,13 +384,7 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
         when {
             showExitConfirmation -> showExitConfirmation = false
             preview -> preview = false
-            playbackEpisode != null -> {
-                playbackEpisode = null
-                playbackVideo = null
-                playbackEpisodes = emptyList()
-                playbackStartPositionMs = 0L
-                contentRevision++
-            }
+            playbackEpisode != null -> closePlayback()
             remoteDetail != null -> {
                 remoteDetail = null
                 contentRevision++
@@ -349,7 +398,7 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
     Box(Modifier.fillMaxSize().background(Color(0xFF090D13))) {
         Box(
             Modifier.fillMaxSize()
-                .then(if (remoteDetail != null || playbackEpisode != null) Modifier.focusProperties { canFocus = false } else Modifier)
+                .then(if (remoteDetail != null || (playbackEpisode != null && !orbitPlaybackLocked)) Modifier.focusProperties { canFocus = false } else Modifier)
         ) {
             val movie = selected
             when {
@@ -379,7 +428,7 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
                     },
                     onOpenSources = { section = "配置" }
                 )
-                section == "Orbit" && (!orbitRepository.localSettings.enabled || !orbitRepository.localSettings.unlocked().also { orbitUnlockRevision }) -> OrbitAccessGate(orbitRepository.localSettings, sectionContentEntryFocus, sectionNavigationFocus) { orbitUnlockRevision++ }
+                section == "Orbit" && !orbitAccessGranted -> OrbitAccessGate(orbitSettings, sectionContentEntryFocus, sectionNavigationFocus) { orbitUnlockRevision++ }
                 section == "Orbit" -> OrbitPluginScreen(
                     repository = orbitRepository,
                     listActive = remoteDetail == null && playbackEpisode == null && !showExitConfirmation,
@@ -450,7 +499,8 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
                         detailReturnFocusRequester = requester
                         remoteDetail = video
                     },
-                    onResume = { record -> resumeWatch(record, resetCompleted = false) }
+                    onResume = { record -> resumeWatch(record, resetCompleted = false) },
+                    onDeleteRecord = hubSyncEngine::deleteWatchRecord
                 )
                 movie != null -> {
                 LazyColumn(contentPadding = PaddingValues(bottom = 35.dp)) {
@@ -542,7 +592,6 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
             ) {
                 RemoteVideoDetailScreen(
                     repository = videoRepository,
-                    tmdbSettings = tmdbSettings,
                     tmdbRepository = tmdbRepository,
                     hubSyncEngine = hubSyncEngine,
                     entryFocusRequester = detailEntryFocus,
@@ -566,7 +615,7 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
                 )
             }
         }
-        if (playbackEpisode != null && playbackVideo != null) {
+        if (playbackEpisode != null && playbackVideo != null && !orbitPlaybackLocked) {
             val playingVideo = playbackVideo!!
             val playingEpisode = playbackEpisode!!
             val playingLine = playbackLine
@@ -581,6 +630,8 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
                 orbitSelection = playingOrbit,
                 orbitNextResolver = orbitNextResolver,
                 orbitSession = orbitSession,
+                orbitPlaybackLifecycle = lifecycle.takeIf { section == "Orbit" },
+                orbitPlaybackAllowed = { orbitSettings.enabled && orbitSettings.unlocked() },
                 onAutoNext = { next ->
                     currentProgressKey = null
                     next.orbitSelection?.let { orbitHistory.save(it, 0L, 0L) }
@@ -609,13 +660,9 @@ private fun NovaHome(videoRepository: MacCmsRepository, hubSyncEngine: HubSyncEn
                         currentProgressKey = null
                         playbackScope.launch { hubSyncEngine.syncAfterPlaybackExit(key) }
                     }
-                    playbackEpisode = null
-                    playbackVideo = null
-                    playbackEpisodes = emptyList()
-                    playbackStartPositionMs = 0L
+                    closePlayback()
                     orbitSession = null
                     orbitNextResolver = null
-                    contentRevision++
                 },
                 onSelectEpisode = { selectedEpisode ->
                     currentProgressKey = null

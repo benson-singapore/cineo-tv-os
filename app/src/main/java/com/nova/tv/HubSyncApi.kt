@@ -15,7 +15,12 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 // Shared by credential transitions, settings commits and TMDB cache access.
-internal object TmdbAccessGate { val lock = Any() }
+internal object TmdbAccessGate {
+    val lock = Any()
+    private val changes = kotlinx.coroutines.flow.MutableStateFlow(0L)
+    val revision: kotlinx.coroutines.flow.StateFlow<Long> = changes
+    fun notifyChanged() = synchronized(lock) { changes.value++ }
+}
 
 internal data class HubHttpReply(val status: Int, val envelope: HubEnvelopeResult, val retryAfterSeconds: Long?)
 
@@ -65,11 +70,13 @@ internal class DeviceCredentialStore(context: Context) {
             CineoDatabase(appContext).use { it.invalidateHubSettings(revoked = true) }
         }.isSuccess
         val revokedSaved = preferences.edit().putBoolean(REVOKED, true).putString(LAST_FAILURE, null).commit()
+        TmdbAccessGate.notifyChanged()
         check(invalidated || revokedSaved) { "无法保存撤销状态，请重新绑定" }
     }
     fun clearLocalBinding() = synchronized(TmdbAccessGate.lock) {
         preferences.edit().remove(DEVICE_ID).remove(TOKEN_IV).remove(TOKEN_CIPHER)
             .remove(CURSOR).remove(GENERATION).remove(BINDING_INSTANCE).remove(REVOKED).remove(LAST_FAILURE).remove(LAST_SYNC_AT).apply()
+        TmdbAccessGate.notifyChanged()
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -174,7 +181,7 @@ internal data class SyncStatus(val label: String, val detail: String? = null, va
 internal class HubApiException(val failure: HubFailure) : Exception("Hub 请求失败")
 
 internal fun SyncEnvelope.toJson(): JSONObject = JSONObject().put("entity", entity).put("key", key)
-    .put("updated_at", updatedAt).put("deleted", deleted).put("payload", payload?.let(::JSONObject))
+    .put("updated_at", updatedAt).put("deleted", deleted).put("payload", if (deleted) null else payload?.let(::JSONObject))
 
 internal fun JSONObject.toSyncEnvelope(deviceId: String = ""): SyncEnvelope = SyncEnvelope(
     entity = optString("entity"), key = optString("key"), updatedAt = optLong("updated_at"),

@@ -78,6 +78,8 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -100,8 +102,10 @@ internal val LocalTmdbMetadataRepository = staticCompositionLocalOf<TmdbMetadata
 private fun cachedTmdbMetadata(video: RemoteVideo): TmdbTvMetadata? {
     val repository = LocalTmdbMetadataRepository.current ?: return null
     val revision by repository.cacheRevision.collectAsState()
-    val metadata by produceState<TmdbTvMetadata?>(null, repository, video, revision) {
-        value = repository.cachedDetails(video)
+    val configuration by repository.configurationRevision.collectAsState()
+    var metadata by remember(repository, video, configuration) { mutableStateOf<TmdbTvMetadata?>(null) }
+    LaunchedEffect(repository, video, revision, configuration) {
+        metadata = repository.cachedDetails(video)
     }
     return metadata
 }
@@ -799,12 +803,14 @@ private fun RemoteHomeHero(
     onSecondary: (RemoteVideo, FocusRequester) -> Unit
 ) {
     val metadata = cachedTmdbMetadata(video)
+    val tmdbRepository = LocalTmdbMetadataRepository.current
     val displayVideo = metadata.displayVideo(video)
     val artworkUrl = metadata?.backdropUrl?.takeIf(String::isNotBlank) ?: displayVideo.posterUrl
-    var artwork by remember(artworkUrl) { mutableStateOf<LoadedArtwork?>(null) }
+    val configuration = tmdbRepository?.configurationRevision?.collectAsState()?.value
+    var artwork by remember(artworkUrl, configuration) { mutableStateOf<LoadedArtwork?>(null) }
     val secondaryFocusRequester = remember(video.id) { FocusRequester() }
-    LaunchedEffect(artworkUrl) {
-        artwork = loadArtwork(artworkUrl) ?: loadArtwork(video.posterUrl)
+    LaunchedEffect(artworkUrl, configuration) {
+        artwork = loadArtwork(artworkUrl, tmdbRepository) ?: loadArtwork(video.posterUrl)
     }
     Box(Modifier.fillMaxWidth().height(420.dp).clipToBounds()) {
         val loadedArtwork = artwork
@@ -953,14 +959,15 @@ private fun HomeContentRail(
 }
 
 @Composable
-fun LocalVideoListScreen(
+internal fun LocalVideoListScreen(
     repository: MacCmsRepository,
     section: String,
     dataRevision: Int,
     entryFocusRequester: FocusRequester,
     menuFocusRequester: FocusRequester,
     onOpenDetail: (RemoteVideo, FocusRequester) -> Unit,
-    onResume: (WatchRecord) -> Unit
+    onResume: (WatchRecord) -> Unit,
+    onDeleteRecord: suspend (WatchRecord) -> MacCmsRepository.WatchDeletion,
 ) {
     var records by remember { mutableStateOf(repository.watchHistory()) }
     var favorites by remember { mutableStateOf(repository.favorites()) }
@@ -969,13 +976,68 @@ fun LocalVideoListScreen(
         favorites = repository.favorites()
     }
     val isContinue = section == "继续观看"
+    val scope = rememberCoroutineScope()
+    val grid = rememberLazyGridState()
+    var deletion by remember(section) { mutableStateOf<WatchRecord?>(null) }
+    var deleting by remember(section) { mutableStateOf(false) }
+    var message by remember(section) { mutableStateOf<String?>(null) }
+    var restoreIndex by remember(section) { mutableStateOf<Int?>(null) }
+    val cancelFocus = remember { FocusRequester() }
     val continued = records.filter { it.positionMs > 0 && !it.isComplete }
     val videos = if (isContinue) continued.map { it.video } else favorites
     val recordsById = continued.associateBy { it.video.id }
+    LaunchedEffect(restoreIndex, videos) {
+        val target = restoreIndex ?: return@LaunchedEffect
+        if (videos.isEmpty()) {
+            runCatching { menuFocusRequester.requestFocus() }
+            restoreIndex = null
+        } else {
+            grid.scrollToItem(target.coerceAtMost(videos.lastIndex))
+        }
+    }
+    deletion?.let { record ->
+        fun dismiss() {
+            restoreIndex = videos.indexOfFirst { it.id == record.video.id }.coerceAtLeast(0)
+            deletion = null
+        }
+        Dialog(onDismissRequest = { if (!deleting) dismiss() }) {
+            Column(Modifier.widthIn(max = 460.dp).clip(RoundedCornerShape(18.dp))
+                .background(Color(0xFF18222E)).padding(26.dp)) {
+                Text("删除播放记录？", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(10.dp))
+                Text("《${record.video.title}》的观看进度将被清除。已绑定的设备在同步后更新。", color = ScreenMuted, fontSize = 14.sp)
+                Spacer(Modifier.height(20.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvActionButton("取消", modifier = Modifier.focusRequester(cancelFocus)) { if (!deleting) dismiss() }
+                    TvActionButton(if (deleting) "正在删除…" else "确认删除", modifier = Modifier.testTag("watch-delete-confirm")) {
+                        if (deleting) return@TvActionButton
+                        deleting = true
+                        scope.launch {
+                            val result = try { onDeleteRecord(record) }
+                            catch (cancelled: CancellationException) { throw cancelled }
+                            catch (_: Exception) { null }
+                            finally { deleting = false }
+                            message = when (result) {
+                                MacCmsRepository.WatchDeletion.QUEUED -> "已删除播放记录，等待 Hub 同步。"
+                                MacCmsRepository.WatchDeletion.LOCAL_ONLY -> "已删除此电视的播放记录。"
+                                MacCmsRepository.WatchDeletion.UNVERIFIED -> "无法确认这条记录的同步身份，记录已保留。"
+                                MacCmsRepository.WatchDeletion.CHANGED -> "这条记录已更新，请重试。"
+                                null -> "删除失败，请重试。"
+                            }
+                            dismiss()
+                            records = repository.watchHistory()
+                        }
+                    }
+                }
+            }
+            LaunchedEffect(Unit) { runCatching { cancelFocus.requestFocus() } }
+        }
+    }
     Column(Modifier.fillMaxSize().padding(start = 108.dp, end = 38.dp, top = 28.dp, bottom = 22.dp)) {
         Text(section, color = Color.White, fontSize = 31.sp, fontWeight = FontWeight.Bold)
         Spacer(Modifier.height(8.dp))
         Text("${videos.size} 部影片", color = ScreenMuted, fontSize = 12.sp)
+        message?.let { Text(it, color = ScreenMuted, fontSize = 12.sp) }
         Spacer(Modifier.height(16.dp))
         if (videos.isEmpty()) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -985,6 +1047,7 @@ fun LocalVideoListScreen(
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 val gridColumns = ((maxWidth + 14.dp) / (175.dp + 14.dp)).toInt().coerceAtLeast(1)
                 LazyVerticalGrid(
+                    state = grid,
                     modifier = Modifier.fillMaxSize(),
                     columns = GridCells.Adaptive(175.dp),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -993,18 +1056,42 @@ fun LocalVideoListScreen(
                     itemsIndexed(videos, key = { _, video -> video.id }) { index, video ->
                         val fallbackFocusRequester = remember(video.id) { FocusRequester() }
                         val videoFocusRequester = if (index == 0) entryFocusRequester else fallbackFocusRequester
-                        VideoResultCard(
-                            video = video,
-                            onClick = {
-                                val record = recordsById[video.id]
-                                if (isContinue && record != null) onResume(record) else onOpenDetail(video, videoFocusRequester)
-                            },
-                            progress = recordsById[video.id]?.progress,
-                            modifier = Modifier.focusRequester(videoFocusRequester)
-                                .focusProperties {
-                                    if (index % gridColumns == 0) left = menuFocusRequester
+                        val record = recordsById[video.id].takeIf { isContinue }
+                        val deleteFocus = remember(video.id) { FocusRequester() }
+                        LaunchedEffect(restoreIndex, videos.size) {
+                            if (restoreIndex?.coerceAtMost(videos.lastIndex) == index) {
+                                withFrameNanos { }
+                                runCatching { videoFocusRequester.requestFocus() }
+                                restoreIndex = null
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            VideoResultCard(
+                                video = video,
+                                onClick = {
+                                    val record = recordsById[video.id]
+                                    if (isContinue && record != null) onResume(record) else onOpenDetail(video, videoFocusRequester)
+                                },
+                                progress = recordsById[video.id]?.progress,
+                                modifier = Modifier.focusRequester(videoFocusRequester)
+                                    .focusProperties {
+                                        if (index % gridColumns == 0) left = menuFocusRequester
+                                        if (record != null) down = deleteFocus
+                                    }
+                            )
+                            if (record != null) {
+                                TvActionButton("删除记录", modifier = Modifier.fillMaxWidth()
+                                    .testTag("watch-delete-${video.id}").focusRequester(deleteFocus)
+                                    .focusProperties {
+                                        up = videoFocusRequester
+                                        if (index % gridColumns == 0) left = menuFocusRequester
+                                    }
+                                ) {
+                                    message = null
+                                    deletion = record
                                 }
-                        )
+                            }
+                        }
                     }
                 }
             }
@@ -1114,7 +1201,7 @@ internal fun OrbitSettingsPage(repository: OrbitPluginRepository, entryFocusRequ
         Spacer(Modifier.height(18.dp))
         Text("访问密码", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(5.dp))
-        Text(if (hasPassword) "已设置密码；验证后可在所选时长内直接进入。" else "设置密码后，进入 Orbit 时需要验证。", color = ScreenMuted, fontSize = 12.sp)
+        Text(if (hasPassword) "离开 Orbit 后开始计时，时长内返回无需验证。" else "设置密码后，进入 Orbit 时需要验证。", color = ScreenMuted, fontSize = 12.sp)
         Spacer(Modifier.height(14.dp))
         Text("免验证时长", color = Color.White.copy(alpha = .84f), fontSize = 13.sp)
         Spacer(Modifier.height(8.dp))
@@ -1660,10 +1747,10 @@ private fun TmdbSettingsPage(
             Spacer(Modifier.height(22.dp))
             Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(alpha = .08f)))
             Spacer(Modifier.height(18.dp))
-            Text("剧集信息缓存", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            Text("影片资料和图片缓存", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
             Spacer(Modifier.height(7.dp))
             Text(
-                "每次打开详情都会刷新访问时间；超过所选时长未访问的缓存会自动清理，下次打开时重新从 TMDB 获取。",
+                "打开详情会刷新缓存访问时间。临时浏览的影片按所选时长保留；播放记录中的影片持续保留。",
                 color = ScreenMuted,
                 fontSize = 12.sp,
                 lineHeight = 18.sp
@@ -2163,7 +2250,6 @@ private fun ImportSourcesDialog(onDismiss: () -> Unit, onImport: (String) -> Uni
 @Composable
 internal fun RemoteVideoDetailScreen(
     repository: MacCmsRepository,
-    tmdbSettings: TmdbSettingsStore,
     tmdbRepository: TmdbMetadataRepository,
     hubSyncEngine: HubSyncEngine,
     entryFocusRequester: FocusRequester,
@@ -2173,9 +2259,10 @@ internal fun RemoteVideoDetailScreen(
     var detail by remember(initial.id) { mutableStateOf<RemoteVideoDetail?>(null) }
     var loading by remember(initial.id) { mutableStateOf(true) }
     var error by remember(initial.id) { mutableStateOf<String?>(null) }
-    var tmdbDetails by remember(initial.id) { mutableStateOf<TmdbTvMetadata?>(null) }
-    var tmdbLoading by remember(initial.id) { mutableStateOf(false) }
-    var tmdbError by remember(initial.id) { mutableStateOf<String?>(null) }
+    val tmdbConfiguration by tmdbRepository.configurationRevision.collectAsState()
+    var tmdbDetails by remember(initial.id, tmdbConfiguration) { mutableStateOf<TmdbTvMetadata?>(null) }
+    var tmdbLoading by remember(initial.id, tmdbConfiguration) { mutableStateOf(false) }
+    var tmdbError by remember(initial.id, tmdbConfiguration) { mutableStateOf<String?>(null) }
     var lineIndex by remember(initial.id) { mutableIntStateOf(0) }
     var favorite by remember(initial.id) { mutableStateOf(repository.isFavorite(initial.id)) }
     var showAllEpisodes by remember(initial.id) { mutableStateOf(false) }
@@ -2226,38 +2313,36 @@ internal fun RemoteVideoDetailScreen(
         preserveDetailTopOnEntry.value = true
         detailListState.scrollToItem(0)
         runCatching { entryFocusRequester.requestFocus() }
-        val earlyTmdbRequest = if (tmdbSettings.isConfigured() && isLikelySeries(initial, null)) {
-            tmdbLoading = true
-            async { tmdbRepository.loadDetails(initial) }
-        } else null
-        var resolved: RemoteVideoDetail? = null
         try {
-            resolved = repository.detail(initial)
-            detail = resolved
+            detail = repository.detail(initial)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (failure: Exception) {
             error = failure.message ?: "影片详情加载失败"
         } finally {
             loading = false
         }
-        val video = resolved?.video ?: initial
-        if (earlyTmdbRequest != null) {
-            try {
-                tmdbDetails = earlyTmdbRequest.await()
-                if (tmdbDetails == null) tmdbError = "TMDB 暂无匹配剧集，继续显示资源站信息。"
-            } catch (failure: Exception) {
-                tmdbError = "TMDB 信息加载失败，继续显示资源站信息。"
-            } finally {
-                tmdbLoading = false
-            }
-        } else if (tmdbSettings.isConfigured() && isLikelySeries(video, resolved)) {
-            tmdbLoading = true
-            try {
-                tmdbDetails = tmdbRepository.loadDetails(video)
-                if (tmdbDetails == null) tmdbError = "TMDB 暂无匹配剧集，继续显示资源站信息。"
-            } catch (failure: Exception) {
-                tmdbError = "TMDB 信息加载失败，继续显示资源站信息。"
-            } finally {
-                tmdbLoading = false
+    }
+    LaunchedEffect(initial.id, tmdbRepository, tmdbConfiguration) {
+        tmdbLoading = true
+        tmdbError = null
+        try {
+            tmdbDetails = tmdbRepository.cachedDetails(initial)
+            tmdbDetails = tmdbRepository.loadDetails(initial)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            tmdbDetails = null
+            tmdbError = "TMDB 信息加载失败，暂时显示资源站信息。"
+        } finally {
+            tmdbLoading = false
+        }
+    }
+    LaunchedEffect(tmdbDetails, tmdbRepository, tmdbConfiguration) {
+        // Keep stills and portraits available even when their lazy rows were never opened.
+        tmdbDetails?.artworkUrls()?.chunked(4)?.forEach { batch ->
+            coroutineScope {
+                batch.forEach { url -> launch { tmdbArtworkBytes(url, tmdbRepository) } }
             }
         }
     }
@@ -2267,8 +2352,8 @@ internal fun RemoteVideoDetailScreen(
     val displayTitle = tmdbDetails?.title?.takeIf(String::isNotBlank) ?: video.title
     val requestedSeason = Regex("(?i)(?:第\\s*(\\d+)\\s*季|S(\\d{1,2})(?:\\b|$))")
         .find(video.title)?.groupValues?.drop(1)?.firstNotNullOfOrNull { it.toIntOrNull() }
-    val tmdbSeason = tmdbDetails?.seasons?.firstOrNull { it.number == requestedSeason }
-        ?: tmdbDetails?.seasons?.firstOrNull()
+    val tmdbSeason = if (requestedSeason != null) tmdbDetails?.seasons?.firstOrNull { it.number == requestedSeason }
+        else tmdbDetails?.seasons?.firstOrNull()
     val description = tmdbSeason?.let { it.overview }?.takeIf(String::isNotBlank)
         ?: tmdbDetails?.overview?.takeIf(String::isNotBlank)
         ?: video.description
@@ -2297,9 +2382,11 @@ internal fun RemoteVideoDetailScreen(
         episodeRowState.scrollToItem(rememberedEpisodeIndex)
     }
     val episodePoster = tmdbDetails?.posterUrl?.takeIf(String::isNotBlank) ?: video.posterUrl
-    val heroArtworkUrl = tmdbDetails?.backdropUrl?.takeIf(String::isNotBlank) ?: episodePoster
-    var heroArtwork by remember(heroArtworkUrl) { mutableStateOf<LoadedArtwork?>(null) }
-    LaunchedEffect(heroArtworkUrl) { heroArtwork = loadArtwork(heroArtworkUrl) }
+    val heroArtworkUrl = tmdbDetails?.backdropUrl?.takeIf(String::isNotBlank) ?: video.posterUrl
+    var heroArtwork by remember(heroArtworkUrl, tmdbConfiguration) { mutableStateOf<LoadedArtwork?>(null) }
+    LaunchedEffect(heroArtworkUrl, video.posterUrl, tmdbConfiguration) {
+        heroArtwork = loadArtwork(heroArtworkUrl, tmdbRepository) ?: loadArtwork(video.posterUrl)
+    }
 
     if (showSources) {
         PlaybackSourcesDialog(repository, initial, video, onDismiss = { showSources = false }) { resolved ->
@@ -2359,55 +2446,62 @@ internal fun RemoteVideoDetailScreen(
                     .90f to ScreenInk.copy(alpha = .82f),
                     1f to ScreenInk
                 ))))
-                Column(
-                    Modifier.align(Alignment.CenterStart)
-                        .padding(start = 140.dp, end = 40.dp)
-                        .widthIn(max = 780.dp)
+                Row(
+                    Modifier.align(Alignment.CenterStart).padding(start = 108.dp, end = 40.dp),
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(displayTitle, color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold, maxLines = 2)
-                    if (tmdbDetails?.originalTitle?.isNotBlank() == true && tmdbDetails?.originalTitle != displayTitle) {
-                        Spacer(Modifier.height(5.dp))
-                        Text(tmdbDetails!!.originalTitle, color = ScreenMuted, fontSize = 13.sp, maxLines = 1)
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    val metadata = buildList {
-                        if (displayYear.isNotBlank()) add(displayYear)
-                        add(video.category.ifBlank { "剧集" })
-                        if (displayRating.isNotBlank()) add("★ $displayRating")
-                        tmdbDetails?.runtimeMinutes?.takeIf { it > 0 }?.let { add("$it 分钟/集") }
-                        if (tmdbDetails?.genres?.isNotEmpty() == true) add(tmdbDetails!!.genres.joinToString(" / "))
-                    }.joinToString("　·　")
-                    Text(metadata, color = AccentGold, fontSize = 13.sp, maxLines = 2)
-                    Spacer(Modifier.height(8.dp))
-                    Text("播放来源：${video.sourceName}", color = ScreenMuted, fontSize = 12.sp, maxLines = 1)
-                    Spacer(Modifier.height(18.dp))
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val firstEpisode = selectedLine?.episodes?.firstOrNull()
-                        val continueTarget = resumeTarget ?: watchRecord?.takeIf { it.episode.url.isNotBlank() }?.let { record ->
-                            PlaybackLine(record.lineName, listOf(record.episode)) to record.episode
+                    RemoteArtwork(
+                        episodePoster, displayTitle,
+                        Modifier.width(132.dp).aspectRatio(2f / 3f).clip(RoundedCornerShape(8.dp)),
+                        fallbackUrl = video.posterUrl
+                    )
+                    Column(Modifier.widthIn(max = 660.dp).weight(1f, fill = false)) {
+                        Text(displayTitle, color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Bold, maxLines = 2)
+                        if (tmdbDetails?.originalTitle?.isNotBlank() == true && tmdbDetails?.originalTitle != displayTitle) {
+                            Spacer(Modifier.height(5.dp))
+                            Text(tmdbDetails!!.originalTitle, color = ScreenMuted, fontSize = 13.sp, maxLines = 1)
                         }
-                        TvActionButton(
-                            if (watchRecord != null) "▶  继续播放" else "▶  播放",
-                            primary = true,
-                            modifier = heroActionFocusModifier().focusRequester(entryFocusRequester)
-                        ) {
-                            val target = continueTarget
-                            if (watchRecord != null && target != null) onPlay(video, target.first, target.second, entryFocusRequester)
-                            else if (firstEpisode != null) onPlay(video, selectedLine, firstEpisode, entryFocusRequester)
-                        }
-                        TvActionButton(
-                            if (favorite) "✓ 已收藏" else "＋ 加入收藏",
-                            selected = favorite,
-                            modifier = heroActionFocusModifier()
-                        ) {
-                            favorite = !favorite
-                            repository.setFavorite(video, favorite)
-                            hubSyncEngine.scheduleFavoritePush(repository.favoriteSyncKey(video).orEmpty())
-                        }
-                    }
-                    if (tmdbLoading) {
+                        Spacer(Modifier.height(10.dp))
+                        val metadata = buildList {
+                            if (displayYear.isNotBlank()) add(displayYear)
+                            if (tmdbDetails?.genres.isNullOrEmpty() && video.category.isNotBlank()) add(video.category)
+                            if (validCoverRating(displayRating)) add("★ $displayRating")
+                            tmdbDetails?.runtimeMinutes?.takeIf { it > 0 }?.let { add(if (tmdbDetails?.isMovie == true) "$it 分钟" else "$it 分钟/集") }
+                            if (tmdbDetails?.genres?.isNotEmpty() == true) add(tmdbDetails!!.genres.joinToString(" / "))
+                        }.joinToString("　·　")
+                        Text(metadata, color = AccentGold, fontSize = 13.sp, maxLines = 2)
                         Spacer(Modifier.height(8.dp))
-                        Text("正在补充 TMDB 信息…", color = ScreenMuted, fontSize = 11.sp)
+                        Text("播放来源：${video.sourceName}", color = ScreenMuted, fontSize = 12.sp, maxLines = 1)
+                        Spacer(Modifier.height(18.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                            val firstEpisode = selectedLine?.episodes?.firstOrNull()
+                            val continueTarget = resumeTarget ?: watchRecord?.takeIf { it.episode.url.isNotBlank() }?.let { record ->
+                                PlaybackLine(record.lineName, listOf(record.episode)) to record.episode
+                            }
+                            TvActionButton(
+                                if (watchRecord != null) "▶  继续播放" else "▶  播放",
+                                primary = true,
+                                modifier = heroActionFocusModifier().focusRequester(entryFocusRequester)
+                            ) {
+                                val target = continueTarget
+                                if (watchRecord != null && target != null) onPlay(video, target.first, target.second, entryFocusRequester)
+                                else if (firstEpisode != null) onPlay(video, selectedLine, firstEpisode, entryFocusRequester)
+                            }
+                            TvActionButton(
+                                if (favorite) "✓ 已收藏" else "＋ 加入收藏",
+                                selected = favorite,
+                                modifier = heroActionFocusModifier()
+                            ) {
+                                favorite = !favorite
+                                repository.setFavorite(video, favorite)
+                                hubSyncEngine.scheduleFavoritePush(repository.favoriteSyncKey(video).orEmpty())
+                            }
+                        }
+                        if (tmdbLoading) {
+                            Spacer(Modifier.height(8.dp))
+                            Text("正在补充 TMDB 信息…", color = ScreenMuted, fontSize = 11.sp)
+                        }
                     }
                 }
             }
@@ -2417,6 +2511,7 @@ internal fun RemoteVideoDetailScreen(
                 Spacer(Modifier.height(8.dp))
                 Text(description.ifBlank { "该站点没有提供影片简介。" }, color = ScreenMuted, fontSize = 14.sp, lineHeight = 22.sp, maxLines = 5)
                 Spacer(Modifier.height(18.dp))
+                tmdbError?.let { Text(it, color = ScreenMuted, fontSize = 12.sp) }
                 if (loading) Text("正在加载详情和播放线路…", color = ScreenMuted, fontSize = 13.sp)
                 if (error != null) Text("详情加载失败：${error.orEmpty()}", color = Color(0xFFFF9C8C), fontSize = 12.sp)
                 if (lines.isEmpty() && !loading && error == null) Text("站点未提供可播放的选集", color = ScreenMuted, fontSize = 13.sp)
@@ -2579,13 +2674,6 @@ internal fun RemoteVideoDetailScreen(
     }
 }
 
-private fun isLikelySeries(video: RemoteVideo, detail: RemoteVideoDetail?): Boolean {
-    val category = video.category.lowercase()
-    if (Regex("电视剧|剧集|连续剧|番剧|动漫|动画|短剧|韩剧|日剧|美剧|泰剧|网剧|series|season|tv").containsMatchIn(category)) return true
-    if (Regex("(?i)(?:第\\s*\\d+\\s*季|S\\d{1,2}E?\\d*)").containsMatchIn(video.title)) return true
-    return detail?.lines?.any { it.episodes.size > 1 } == true
-}
-
 private fun episodeNumber(title: String): Int? {
     val match = Regex("(?i)(?:第\\s*0*(\\d+)\\s*集|(?:EP?|E)\\s*0*(\\d+)|S\\d+E\\s*0*(\\d+))").find(title)
     return match?.groupValues?.drop(1)?.firstNotNullOfOrNull { it.toIntOrNull() }
@@ -2684,6 +2772,8 @@ internal fun TvVideoPlayerScreen(
     orbitSelection: OrbitWatchSelection?,
     orbitNextResolver: (suspend (OrbitWatchSelection) -> PreparedPlaybackNext?)?,
     orbitSession: OrbitPlaybackSession?,
+    orbitPlaybackLifecycle: Lifecycle?,
+    orbitPlaybackAllowed: () -> Boolean,
     onAutoNext: (PreparedPlaybackNext) -> Unit,
     startPositionMs: Long = 0L,
     onPlaybackError: () -> Unit = {},
@@ -2716,6 +2806,8 @@ internal fun TvVideoPlayerScreen(
             orbitSelection = orbitSelection,
             orbitNextResolver = orbitNextResolver,
             orbitSession = orbitSession,
+            orbitPlaybackLifecycle = orbitPlaybackLifecycle,
+            orbitPlaybackAllowed = orbitPlaybackAllowed,
             onAutoNext = onAutoNext,
             startPositionMs = startPositionMs,
             onSelectEpisode = onSelectEpisode,
@@ -2750,6 +2842,8 @@ private fun PlayerSurface(
     orbitSelection: OrbitWatchSelection?,
     orbitNextResolver: (suspend (OrbitWatchSelection) -> PreparedPlaybackNext?)?,
     orbitSession: OrbitPlaybackSession?,
+    orbitPlaybackLifecycle: Lifecycle?,
+    orbitPlaybackAllowed: () -> Boolean,
     onAutoNext: (PreparedPlaybackNext) -> Unit,
     startPositionMs: Long,
     onSelectEpisode: (PlaybackEpisode) -> Unit,
@@ -2773,6 +2867,37 @@ private fun PlayerSurface(
     val progressCallback by rememberUpdatedState(onProgress)
     val pauseCallback by rememberUpdatedState(onPause)
     val playbackStarted = remember(player) { mutableStateOf(false) }
+    val canUseOrbitPlayback by rememberUpdatedState(orbitPlaybackAllowed)
+    var resumeOnForeground by remember(player) { mutableStateOf(false) }
+
+    fun startPlayback() {
+        if (orbitPlaybackLifecycle == null ||
+            (orbitPlaybackLifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && canUseOrbitPlayback())
+        ) {
+            resumeOnForeground = false
+            player.play()
+        } else {
+            resumeOnForeground = true
+        }
+    }
+
+    DisposableEffect(player, orbitPlaybackLifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    resumeOnForeground = resumeOnForeground || player.playWhenReady
+                    if (playbackStarted.value && player.duration > 0) {
+                        progressCallback(player.currentPosition.coerceAtLeast(0L), player.duration)
+                    }
+                    player.pause()
+                }
+                Lifecycle.Event.ON_START -> if (resumeOnForeground) startPlayback()
+                else -> Unit
+            }
+        }
+        orbitPlaybackLifecycle?.addObserver(observer)
+        onDispose { orbitPlaybackLifecycle?.removeObserver(observer) }
+    }
     val selectEpisodeCallback by rememberUpdatedState(onSelectEpisode)
     var showEpisodePanel by remember { mutableStateOf(false) }
     var showSourceSearch by remember { mutableStateOf(false) }
@@ -2816,7 +2941,7 @@ private fun PlayerSurface(
                     if (player.duration > 0) progressCallback(player.currentPosition.coerceAtLeast(0L), player.duration)
                     preloadGeneration++; queuedNext = null; lastKnownDuration = 0L
                     player.setMediaItem(playbackMediaItem(result.episode.url, orbitPlaybackIdentity(result.orbitSelection, result.episode.url)))
-                    player.prepare(); player.playWhenReady = true
+                    player.prepare(); startPlayback()
                     autoNextCallback(result)
                 }
             } catch (cancelled: CancellationException) { throw cancelled }
@@ -2911,7 +3036,7 @@ private fun PlayerSurface(
             lastKnownDuration = 0L
             player.setMediaItem(playbackMediaItem(url, playbackId), startPositionMs.coerceAtLeast(0L))
             player.prepare()
-            player.playWhenReady = true
+            startPlayback()
         }
     }
     LaunchedEffect(player, playbackId, episodes) {
@@ -2948,7 +3073,7 @@ private fun PlayerSurface(
                     if (player.playbackState == Player.STATE_ENDED) {
                         player.seekToNextMediaItem()
                         player.prepare()
-                        player.playWhenReady = true
+                        startPlayback()
                     }
                 } catch (_: Exception) {
                     queuedNext = null
@@ -3101,7 +3226,7 @@ private fun PlayerSurface(
                                                     lastKnownDuration = 0L
                                                     player.setMediaItem(playbackMediaItem(result.episode.url, orbitPlaybackIdentity(result.orbitSelection, result.episode.url)))
                                                     player.prepare()
-                                                    player.playWhenReady = true
+                                                    startPlayback()
                                                     autoNextCallback(result)
                                                 }
                                             } catch (cancelled: CancellationException) { throw cancelled }
@@ -3391,8 +3516,12 @@ private fun VideoResultCard(
 @Composable
 internal fun RemoteArtwork(url: String, title: String, modifier: Modifier = Modifier, fallbackUrl: String = "",
     fallbackTextSize: androidx.compose.ui.unit.TextUnit = 44.sp, contentScale: ContentScale = ContentScale.Crop) {
-    var artwork by remember(url) { mutableStateOf<LoadedArtwork?>(null) }
-    LaunchedEffect(url, fallbackUrl) { artwork = loadArtwork(url) ?: loadArtwork(fallbackUrl) }
+    val tmdbRepository = LocalTmdbMetadataRepository.current
+    val configuration = tmdbRepository?.configurationRevision?.collectAsState()?.value
+    var artwork by remember(url, fallbackUrl, configuration) { mutableStateOf<LoadedArtwork?>(null) }
+    LaunchedEffect(url, fallbackUrl, tmdbRepository, configuration) {
+        artwork = loadArtwork(url, tmdbRepository) ?: loadArtwork(fallbackUrl, tmdbRepository)
+    }
     Box(modifier.background(Brush.linearGradient(listOf(Color(0xFF334354), Color(0xFF151B27)))), contentAlignment = Alignment.Center) {
         if (artwork != null) Image(artwork!!.image, contentDescription = title, modifier = Modifier.fillMaxSize(), contentScale = contentScale)
         else Text(title.trim().take(1), color = Color.White.copy(alpha = .72f), fontSize = fallbackTextSize, fontWeight = FontWeight.Bold)
@@ -3401,37 +3530,21 @@ internal fun RemoteArtwork(url: String, title: String, modifier: Modifier = Modi
 
 private data class LoadedArtwork(val image: ImageBitmap, val dominantColor: Color)
 
-private suspend fun loadArtwork(url: String): LoadedArtwork? {
+private suspend fun loadArtwork(url: String, tmdbRepository: TmdbMetadataRepository? = null): LoadedArtwork? {
     if (url.isBlank()) return null
     return withContext(Dispatchers.IO) {
         runCatching {
-            val candidates = listOfNotNull(url, OrbitArtworkDecoder.webpFallback(url))
+            val candidates = listOf(url) + OrbitArtworkDecoder.webpFallbacks(url)
             val bitmap = candidates.firstNotNullOfOrNull { candidate ->
-                runCatching {
-                    val connection = URL(candidate).openConnection().apply { connectTimeout = 7000; readTimeout = 9000 }
-                    try {
-                        val bytes = connection.getInputStream().use { stream ->
-                            val limit = 16 * 1024 * 1024
-                            val output = java.io.ByteArrayOutputStream()
-                            val buffer = ByteArray(8192)
-                            var total = 0
-                            while (true) {
-                                val count = stream.read(buffer)
-                                if (count == -1) break
-                                total += count
-                                require(total <= limit) { "Artwork exceeds byte limit" }
-                                output.write(buffer, 0, count)
-                            }
-                            output.toByteArray()
-                        }
-                        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                            ?: if (OrbitArtworkDecoder.supports(candidate)) {
-                                val plain = OrbitArtworkDecoder.decrypt(bytes)
-                                BitmapFactory.decodeByteArray(plain, 0, plain.size)
-                            } else null
-                    } finally {
-                        (connection as? java.net.HttpURLConnection)?.disconnect()
-                    }
+                runCatching candidateResult@{
+                    val bytes = if (tmdbRepository != null && candidate.startsWith("https://image.tmdb.org/t/p/")) {
+                        tmdbArtworkBytes(candidate, tmdbRepository) ?: return@candidateResult null
+                    } else downloadArtwork(candidate)
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                        ?: if (OrbitArtworkDecoder.supports(candidate)) {
+                            val plain = OrbitArtworkDecoder.decrypt(bytes)
+                            BitmapFactory.decodeByteArray(plain, 0, plain.size)
+                        } else null
                 }.getOrNull()
             } ?: return@runCatching null
             val stepX = (bitmap.width / 24).coerceAtLeast(1)
@@ -3461,6 +3574,43 @@ private suspend fun loadArtwork(url: String): LoadedArtwork? {
                 dominantColor = Color(red / denominator, green / denominator, blue / denominator)
             )
         }.getOrNull()
+    }
+}
+
+private suspend fun tmdbArtworkBytes(url: String, repository: TmdbMetadataRepository): ByteArray? = withContext(Dispatchers.IO) {
+    if (!url.startsWith("https://image.tmdb.org/t/p/")) return@withContext null
+    val access = repository.artworkAccess() ?: return@withContext null
+    repository.readArtwork(url, access)?.let { return@withContext it }
+    val bytes = try {
+        downloadArtwork(url)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        return@withContext null
+    }
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@withContext null
+    bytes.takeIf { repository.saveArtwork(url, it, access) }
+}
+
+private fun downloadArtwork(url: String): ByteArray {
+    val connection = URL(url).openConnection().apply { connectTimeout = 7000; readTimeout = 9000 }
+    try {
+        return connection.getInputStream().use { stream ->
+            val limit = 16 * 1024 * 1024
+            val output = java.io.ByteArrayOutputStream()
+            val buffer = ByteArray(8192)
+            while (true) {
+                val count = stream.read(buffer)
+                if (count == -1) break
+                require(output.size() + count <= limit) { "Artwork exceeds byte limit" }
+                output.write(buffer, 0, count)
+            }
+            output.toByteArray()
+        }
+    } finally {
+        (connection as? java.net.HttpURLConnection)?.disconnect()
     }
 }
 

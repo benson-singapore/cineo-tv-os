@@ -19,12 +19,35 @@ class OrbitArtworkDecoderTest {
         assertTrue(OrbitArtworkDecoder.supports("https://pic.drleao.cn/upload/a.jpeg"))
         assertTrue(OrbitArtworkDecoder.supports("https://pic.qnlycc.cn/upload/a.jpeg?auth_key=test"))
         assertFalse(OrbitArtworkDecoder.supports("https://pic.qnlycc.cn.example.org/a.jpeg"))
-        assertNull(OrbitArtworkDecoder.webpFallback("https://pic.qnlycc.cn/upload/a.jpeg?auth_key=test"))
+        assertTrue(OrbitArtworkDecoder.webpFallbacks("https://pic.qnlycc.cn/upload/a.jpeg?auth_key=test").isEmpty())
         assertFalse(OrbitArtworkDecoder.supports("https://pic.drleao.cn.example.org/a.jpeg"))
         assertFalse(OrbitArtworkDecoder.supports("file:///a.jpeg"))
-        assertEquals("https://new2.drleao.cn/upload/a.jpeg.webp",
-            OrbitArtworkDecoder.webpFallback("https://pic.drleao.cn/upload/a.jpeg?auth_key=expired"))
-        assertNull(OrbitArtworkDecoder.webpFallback("https://example.org/a.jpeg"))
-        assertNull(OrbitArtworkDecoder.webpFallback("https://pic.drleao.cn/static/a.jpeg"))
+        assertEquals(listOf("https://new2.drleao.cn/upload/a.jpeg.webp"),
+            OrbitArtworkDecoder.webpFallbacks("https://pic.drleao.cn/upload/a.jpeg?auth_key=expired"))
+        assertTrue(OrbitArtworkDecoder.webpFallbacks("https://example.org/a.jpeg").isEmpty())
+        assertTrue(OrbitArtworkDecoder.webpFallbacks("https://pic.drleao.cn/static/a.jpeg").isEmpty())
+    }
+
+    @Test fun currentShortDramaCdnSupportsEncryptedOriginalAndWebp() {
+        val original = "https://pic.adjykj.com/upload_01/upload/cover.jpeg?auth_key=example"
+        val mirror = "https://new2.adjykj.com/upload_01/upload/cover.jpeg.webp"
+        assertTrue(OrbitArtworkDecoder.supports(original))
+        assertTrue(OrbitArtworkDecoder.supports(mirror))
+        assertEquals(listOf(mirror), OrbitArtworkDecoder.webpFallbacks(original))
+        assertTrue(OrbitArtworkDecoder.webpFallbacks(mirror).isEmpty())
+        assertFalse(OrbitArtworkDecoder.supports("https://pic.adjykj.com.example.org/cover.jpeg"))
+        assertTrue(OrbitArtworkDecoder.webpFallbacks("https://pic.adjykj.com@example.org/cover.jpeg").isEmpty())
+        assertTrue(OrbitArtworkDecoder.webpFallbacks("https://huangguoai.com/upload/cover.jpeg").isEmpty())
+        assertEquals(
+            listOf("https://new2.adjykj.com/upload_01/cover.jpeg.webp", "https://new2.drleao.cn/upload_01/cover.jpeg.webp"),
+            OrbitArtworkDecoder.webpFallbacks("https://aihuangdou.com/upload_01/cover.jpeg")
+        )
+    }
+
+    @Test fun oldHuangtaoUploadStillUsesLegacyWebpMirror() {
+        assertEquals(
+            listOf("https://new2.drleao.cn/upload/cover.jpg.webp"),
+            OrbitArtworkDecoder.webpFallbacks("https://aihuangdou.com/upload/cover.jpg?auth_key=expired")
+        )
     }
 }

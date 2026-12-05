@@ -22,7 +22,7 @@ internal class HubSyncEngine(
 ) {
     val credentials = DeviceCredentialStore(context.applicationContext)
     private val api = HubSyncApi(credentials)
-    private val database = CineoDatabase(context.applicationContext)
+    private val database = repository.database
     private val mutex = Mutex()
     private val isSyncing = java.util.concurrent.atomic.AtomicBoolean(false)
     private val retryScope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.IO)
@@ -133,6 +133,10 @@ internal class HubSyncEngine(
                         if (failure.failure != HubFailure.ResyncRequired) throw failure
                         rebuildSnapshot(trigger)
                     }
+                    val deleteBaseline = database.readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
+                    database.readSyncOutbox(Int.MAX_VALUE, credentials.generation, deleteBaseline)
+                        .filter(::isVerifiedHistoryDeletion)
+                        .forEach { pendingSinglePushes.put(it, SyncTrigger.RETRY, requestedBinding) }
                     val errors = refreshCloudComponents(
                         applySettings = { applyCloudSettings(trigger) },
                         refreshOrbit = { orbitRepository?.refreshPlugins() },
@@ -264,6 +268,21 @@ internal class HubSyncEngine(
             if (credentials.bindingInstance != requestedBinding) return@launch
             if (item == null) pushOutbox(SyncTrigger.RETRY)
             else pushSingle(item, SyncTrigger.RETRY, requestedBinding)
+        }
+    }
+
+    suspend fun deleteWatchRecord(record: WatchRecord): MacCmsRepository.WatchDeletion = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            if (credentials.isBound && !bindingReady()) return@withContext MacCmsRepository.WatchDeletion.UNVERIFIED
+            val binding = credentials.bindingInstance.takeIf { bindingReady() }
+            val (result, key) = repository.removeWatchRecord(record, binding)
+            if (binding != null && key != null) {
+                database.readSyncOutboxItem("history", key)?.let { item ->
+                    pendingSinglePushes.put(item, SyncTrigger.RETRY, binding)
+                    requestPendingPush()
+                }
+            }
+            result
         }
     }
 
@@ -504,14 +523,15 @@ internal class HubSyncEngine(
                     cursor = next
                 }
                 val baselineAt = System.currentTimeMillis()
-                // Quarantine old queued operations only after a complete snapshot.
-                database.writeSyncState(mapOf("generation" to snapshotGeneration.toString(), "baseline_at" to baselineAt.toString()))
                 val snapshot = snapshotBuffer.completeSnapshot()
-                repository.applyRemoteSyncEnvelopes(snapshot, credentials.deviceId.orEmpty(), isSnapshot = true)
-                repository.recordConfirmedWatch(snapshot)
-                repository.reconcileConfirmedWatchSnapshot(snapshot)
-                credentials.writeCursor(cursor, snapshotGeneration ?: knownGeneration + 1)
-                database.writeSyncState(mapOf("cursor" to cursor.toString()))
+                val newGeneration = snapshotGeneration ?: knownGeneration + 1
+                database.installWatchSnapshotBaseline(newGeneration, baselineAt, snapshot) {
+                    repository.applyRemoteSyncEnvelopes(snapshot, credentials.deviceId.orEmpty(), isSnapshot = true)
+                    repository.recordConfirmedWatch(snapshot)
+                    repository.reconcileConfirmedWatchSnapshot(snapshot)
+                    database.writeSyncState(mapOf("cursor" to cursor.toString()))
+                }
+                credentials.writeCursor(cursor, newGeneration)
                 return
             } catch (failure: HubApiException) {
                 if (failure.failure != HubFailure.ResyncRequired) throw failure
@@ -525,12 +545,12 @@ internal class HubSyncEngine(
         val binding = requireBinding()
         // Fail closed before network or either durable store changes. A failed
         // fetch, empty response, process death or credential write stays closed.
-        database.invalidateHubSettings()
+        tmdbSettings.beginCloudRefresh(binding)
         val reply = api.settings(trigger)
         requireSuccess(reply)
         val data = reply.envelope.data ?: throw IllegalStateException("云端设置为空")
         check(requireBinding() == binding) { "绑定已变更" }
-        tmdbSettings.applyCloudValues(binding, data)
+        tmdbSettings.applyRefreshedCloudValues(binding, data)
     }
 
     private fun requireSuccess(reply: HubHttpReply) {

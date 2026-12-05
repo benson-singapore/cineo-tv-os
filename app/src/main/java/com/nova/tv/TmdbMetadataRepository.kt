@@ -1,6 +1,10 @@
 package com.nova.tv
 
 import android.content.Context
+import android.util.AtomicFile
+import java.io.File
+import java.security.MessageDigest
+import kotlinx.coroutines.CancellationException
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -49,7 +53,10 @@ data class TmdbTvMetadata(
     val runtimeMinutes: Int?,
     val directors: List<TmdbPerson>,
     val cast: List<TmdbPerson>,
-    val seasons: List<TmdbSeasonMetadata>
+    val seasons: List<TmdbSeasonMetadata>,
+    val isMovie: Boolean = false,
+    val tmdbId: Int? = null,
+    val missingSeasons: List<Int> = emptyList(),
 )
 
 /** Stores the TMDB bearer token encrypted with an Android Keystore AES key. */
@@ -57,7 +64,10 @@ class TmdbSettingsStore(context: Context) {
     private val preferences = context.applicationContext
         .getSharedPreferences("cineo_tv_tmdb", Context.MODE_PRIVATE)
     internal val database = CineoDatabase(context.applicationContext)
+    internal val artworkDirectory = File(context.applicationContext.filesDir, "tmdb-artwork")
     private val credentials = DeviceCredentialStore(context.applicationContext)
+    internal val configurationRevision = TmdbAccessGate.revision
+
 
     val cacheRetentionDays: Int
         get() = preferences.getInt(CACHE_RETENTION_DAYS, DEFAULT_CACHE_RETENTION_DAYS)
@@ -85,7 +95,10 @@ class TmdbSettingsStore(context: Context) {
     internal fun hasUnscopedLegacyToken(): Boolean = preferences.contains("token_iv") && preferences.contains("token_ciphertext")
 
     /** Local tokens are kept separately and never overwritten by Hub synchronization. */
-    fun saveToken(token: String) = synchronized(TmdbAccessGate.lock) { saveEncrypted(token, LOCAL_IV, LOCAL_CIPHERTEXT, null) }
+    fun saveToken(token: String) = synchronized(TmdbAccessGate.lock) {
+        saveEncrypted(token, LOCAL_IV, LOCAL_CIPHERTEXT, null)
+        TmdbAccessGate.notifyChanged()
+    }
 
     private fun saveEncrypted(token: String, ivKey: String, cipherKey: String, binding: String?) {
         val normalized = token.trim()
@@ -101,6 +114,7 @@ class TmdbSettingsStore(context: Context) {
 
     fun clearToken() = synchronized(TmdbAccessGate.lock) {
         check(preferences.edit().remove(LOCAL_IV).remove(LOCAL_CIPHERTEXT).commit()) { "无法清除本地 TMDB 凭证" }
+        TmdbAccessGate.notifyChanged()
     }
 
     internal fun saveCloudToken(token: String?, binding: String) {
@@ -124,7 +138,14 @@ class TmdbSettingsStore(context: Context) {
         ))
     }
 
-    internal data class TokenLease(val token: String, val scope: String, val language: String, val includeAdult: Boolean, val source: String) {
+    internal data class TokenLease(
+        val token: String,
+        val scope: String,
+        val language: String,
+        val includeAdult: Boolean,
+        val source: String,
+        val cacheFingerprint: String,
+    ) {
         override fun toString(): String = "TokenLease([redacted])"
     }
 
@@ -148,12 +169,34 @@ class TmdbSettingsStore(context: Context) {
         val epoch = database.readSyncState("hub_settings_epoch", "none")
         val revoked = credentials.revoked || database.readSyncState("device_revoked") == "1"
         val material = "v2:$currentBinding:$epoch:$revoked:${if (isCloud) "cloud" else "local"}:$iv"
-        val scope = java.security.MessageDigest.getInstance("SHA-256").digest(material.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
+        val scope = sha256(material)
         val language = (if (cloudBinding != null) database.readAppSetting("hub.tmdb_language") else null)
             ?.takeIf { it.matches(Regex("[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")) } ?: "zh-CN"
         val adult = cloudBinding != null && database.readAppSetting("hub.include_adult") == "true"
-        TokenLease(token, scope, language, adult, if (isCloud) "cloud" else "local")
+        val source = if (isCloud) "cloud" else "local"
+        val bindingState = when {
+            currentBinding == "unbound" -> "unbound"
+            !revoked && database.bindingMatches(currentBinding) -> "bound"
+            else -> "inactive"
+        }
+        val credentialIdentity = if (isCloud) token else iv
+        val fingerprint = sha256(
+            listOf(currentBinding, bindingState, source, credentialIdentity, language, adult.toString()).joinToString("\u0000")
+        )
+        TokenLease(token, scope, language, adult, source, fingerprint)
+    }
+
+    internal fun beginCloudRefresh(binding: String) = synchronized(TmdbAccessGate.lock) {
+        check(credentials.isBound && !credentials.revoked && credentials.bindingInstance == binding && database.bindingMatches(binding))
+        val proof = tokenLease()?.let { it.scope to it.cacheFingerprint }
+        database.invalidateHubSettings(refreshProof = proof)
+    }
+
+    internal fun applyRefreshedCloudValues(binding: String, data: JSONObject) = synchronized(TmdbAccessGate.lock) {
+        applyCloudValues(binding, data)
+        val current = tokenLease()
+        database.finishTmdbCacheRefresh(current?.scope, current?.cacheFingerprint)
+        TmdbAccessGate.notifyChanged()
     }
 
     internal fun leaseIsCurrent(lease: TokenLease): Boolean = synchronized(TmdbAccessGate.lock) { tokenLease() == lease }
@@ -199,16 +242,62 @@ class TmdbSettingsStore(context: Context) {
 }
 
 /** Fetches details on demand and shares cached metadata with browsing screens. */
-class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
+class TmdbMetadataRepository internal constructor(
+    private val settings: TmdbSettingsStore,
+    private val fetchResponse: ((String, Map<String, String>) -> JSONObject)? = null,
+    private val watchHistory: () -> List<WatchRecord> = { emptyList() },
+) {
     private val database = settings.database
 
     private val revision = MutableStateFlow(0L)
     val cacheRevision = revision.asStateFlow()
+    internal val configurationRevision = settings.configurationRevision
 
-    fun clearCache() {
+    private var clearGeneration = 0L
+
+    fun clearCache() = synchronized(TmdbAccessGate.lock) {
+        clearGeneration++
         database.clearTmdbMetadataCache()
+        settings.artworkDirectory.listFiles()?.forEach { it.delete() }
         revision.update { it + 1 }
     }
+
+    internal data class ArtworkAccess(val lease: TmdbSettingsStore.TokenLease, val generation: Long)
+
+    internal fun artworkAccess(): ArtworkAccess? = synchronized(TmdbAccessGate.lock) {
+        settings.tokenLease()?.let { ArtworkAccess(it, clearGeneration) }
+    }
+
+    internal fun readArtwork(url: String, access: ArtworkAccess): ByteArray? = synchronized(TmdbAccessGate.lock) {
+        if (!artworkAccessIsCurrent(access)) return@synchronized null
+        artworkFile(url, access)?.let { runCatching { it.readFully() }.getOrNull() }
+    }
+
+    internal fun saveArtwork(url: String, bytes: ByteArray, access: ArtworkAccess): Boolean = synchronized(TmdbAccessGate.lock) {
+        if (!artworkAccessIsCurrent(access)) return@synchronized false
+        val file = artworkFile(url, access) ?: return@synchronized false
+        runCatching {
+            val stream = file.startWrite()
+            try {
+                stream.write(bytes)
+                file.finishWrite(stream)
+            } catch (failure: Exception) {
+                file.failWrite(stream)
+                throw failure
+            }
+        }
+        true
+    }
+
+    private fun artworkAccessIsCurrent(access: ArtworkAccess): Boolean =
+        access.generation == clearGeneration && settings.leaseIsCurrent(access.lease)
+
+    private fun artworkFile(url: String, access: ArtworkAccess): AtomicFile? {
+        if (!url.startsWith("https://image.tmdb.org/t/p/")) return null
+        return AtomicFile(File(settings.artworkDirectory, artworkName(url, access.lease.cacheFingerprint)))
+    }
+
+    private fun artworkName(url: String, fingerprint: String): String = sha256("$fingerprint:$url")
 
     /** Cache-only lookup, scoped to the current credential and settings epoch. */
     suspend fun cachedDetails(video: RemoteVideo): TmdbTvMetadata? = withContext(Dispatchers.IO) {
@@ -217,19 +306,26 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
     }
 
     internal fun cacheKeyForLease(video: RemoteVideo, lease: TmdbSettingsStore.TokenLease): String =
-        "${lease.scope}:${lease.language}:${lease.includeAdult}:" + normalize(video.title).ifBlank { video.title.trim().lowercase() }
+        "${lease.scope}:${lease.language}:${lease.includeAdult}:${cacheIdentity(video)}"
 
-    private fun readCachedDetails(video: RemoteVideo, now: Long, lease: TmdbSettingsStore.TokenLease): TmdbTvMetadata? = synchronized(TmdbAccessGate.lock) {
+    private fun cacheIdentity(video: RemoteVideo): String =
+        "v3/" + sha256(listOf(video.sourceId, video.remoteId, video.id).joinToString("\u0000"))
+
+    private fun readCachedDetails(
+        video: RemoteVideo,
+        now: Long,
+        lease: TmdbSettingsStore.TokenLease,
+        touch: Boolean = false,
+    ): TmdbTvMetadata? = synchronized(TmdbAccessGate.lock) {
         if (!settings.leaseIsCurrent(lease)) return@synchronized null
         val key = cacheKeyForLease(video, lease)
         val (json, lastAccessedAt) = database.readTmdbMetadataCache(key) ?: return@synchronized null
-        if (now - lastAccessedAt >= cacheRetentionMillis()) {
-            database.deleteTmdbMetadataCache(key)
-            return@synchronized null
-        }
+        if (now - lastAccessedAt >= cacheRetentionMillis() &&
+            watchHistory().none { cacheIdentity(it.video) == cacheIdentity(video) }
+        ) return@synchronized null
         val metadata = runCatching { JSONObject(json).toTmdbTvMetadata() }.getOrNull()
         if (metadata == null) database.deleteTmdbMetadataCache(key)
-        else database.touchTmdbMetadataCache(key, now)
+        else if (touch) database.touchTmdbMetadataCache(key, now)
         metadata
     }
 
@@ -240,8 +336,30 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
         true
     }
 
-    fun pruneExpiredCache() {
-        database.deleteExpiredTmdbMetadataCache(System.currentTimeMillis() - cacheRetentionMillis())
+    fun pruneExpiredCache() = synchronized(TmdbAccessGate.lock) {
+        val lease = settings.tokenLease() ?: return@synchronized
+        val expired = database.expiredTmdbMetadataKeys(System.currentTimeMillis() - cacheRetentionMillis())
+        if (expired.isEmpty()) return@synchronized
+        val history = watchHistory().map { cacheIdentity(it.video) }.toSet()
+        val pendingScope = database.readSyncState("tmdb_refresh_scope")
+        val removable = expired.filter { key ->
+            val scope = key.substringBefore(':')
+            val identity = key.split(':', limit = 4).last()
+            scope != pendingScope && (scope != lease.scope || identity !in history)
+        }
+        if (removable.isEmpty()) return@synchronized
+        removable.forEach(database::deleteTmdbMetadataCache)
+        val retained = database.tmdbMetadataDocuments().asSequence()
+            .mapNotNull { runCatching { JSONObject(it) }.getOrNull() }
+            .flatMap { json ->
+                val fingerprint = json.optString("artworkFingerprint")
+                if (fingerprint.isBlank()) emptySequence()
+                else json.toTmdbTvMetadata().artworkUrls().asSequence().map { url -> artworkName(url, fingerprint) }
+            }
+            .toHashSet()
+        settings.artworkDirectory.listFiles()?.forEach { file ->
+            if (file.name !in retained) file.delete()
+        }
     }
 
     suspend fun validateToken(token: String) = withContext(Dispatchers.IO) {
@@ -252,49 +370,63 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
     suspend fun loadDetails(video: RemoteVideo): TmdbTvMetadata? {
         return withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            val retentionMillis = cacheRetentionMillis()
             val lease = settings.tokenLease() ?: return@withContext null
             val cacheKey = cacheKeyForLease(video, lease)
-            database.deleteExpiredTmdbMetadataCache(now - retentionMillis)
-            readCachedDetails(video, now, lease)?.let { return@withContext it }
+            val cached = readCachedDetails(video, now, lease, touch = true)
+            pruneExpiredCache()
+            val generation = synchronized(TmdbAccessGate.lock) { clearGeneration }
+            if (cached != null) {
+                val id = cached.tmdbId ?: return@withContext cached
+                if (cached.missingSeasons.isEmpty()) return@withContext cached
+                val recovered = loadSeasons(id, cached.missingSeasons, lease)
+                if (recovered.isEmpty()) return@withContext cached.takeIf { settings.leaseIsCurrent(lease) }
+                val updated = cached.copy(
+                    seasons = (cached.seasons + recovered).distinctBy { it.number }.sortedBy { it.number },
+                    missingSeasons = cached.missingSeasons - recovered.map { it.number }.toSet()
+                )
+                return@withContext updated.takeIf { storeDetails(lease, cacheKey, it, generation) }
+            }
             val token = lease.token
             val year = video.year.take(4).toIntOrNull()
-            val searchTitle = searchTitle(video.title)
-            val searchParameters = linkedMapOf(
-                "query" to searchTitle,
+            val query = searchTitle(video.title)
+            if (query.isBlank()) return@withContext null
+            val parameters = mapOf(
+                "query" to query,
                 "language" to lease.language,
                 "include_adult" to lease.includeAdult.toString()
             )
-            if (year != null) searchParameters["first_air_date_year"] = year.toString()
-            var matches = request("search/tv", token, searchParameters, lease).array("results")
-            fun chooseMatch(candidates: List<JSONObject>): JSONObject? = candidates.mapNotNull { candidate ->
-                val id = candidate.optInt("id", 0)
-                if (id <= 0) null else candidate to matchScore(video, candidate)
-            }.maxByOrNull { it.second }
-                ?.takeIf { it.second >= MIN_MATCH_SCORE }?.first
-            var match = chooseMatch(matches)
-            if (match == null && year != null) {
-                matches = request("search/tv", token, mapOf("query" to searchTitle, "language" to lease.language, "include_adult" to lease.includeAdult.toString()), lease)
-                    .array("results")
-                match = chooseMatch(matches)
+            val preferred = preferredType(video)
+            val alternate = if (preferred == "tv") "movie" else "tv"
+            fun find(type: String, withYear: Boolean): JSONObject? {
+                val yearField = if (type == "tv") "first_air_date_year" else "year"
+                val filters = if (withYear && year != null) parameters + (yearField to year.toString()) else parameters
+                return request("search/$type", token, filters, lease).array("results")
+                    .filter { it.optInt("id") > 0 }
+                    .map { it to matchScore(video, it) }
+                    .maxByOrNull { it.second }
+                    ?.takeIf { it.second >= MIN_MATCH_SCORE }?.first
             }
-            match ?: return@withContext null
-
+            var type = preferred
+            val match = (find(preferred, true)
+                ?: find(alternate, true)?.also { type = alternate }
+                ?: if (year != null) find(preferred, false) ?: find(alternate, false)?.also { type = alternate } else null)
+                ?: return@withContext null
+            val isMovie = type == "movie"
             val id = match.optInt("id")
             val details = request(
-                "tv/$id",
+                "$type/$id",
                 token,
-                mapOf("language" to lease.language, "append_to_response" to "credits,aggregate_credits"), lease
+                mapOf(
+                    "language" to lease.language,
+                    "append_to_response" to if (isMovie) "credits,images" else "credits,aggregate_credits,images",
+                    "include_image_language" to "${lease.language.substringBefore('-')},en,null"
+                ), lease
             )
             val seasonNumbers = details.array("seasons")
                 .map { it.optInt("season_number", -1) }
                 .filter { it > 0 }
                 .distinct()
-            val seasons = coroutineScope {
-                seasonNumbers.map { number -> async {
-                    runCatching { readSeason(id, number, token, lease) }.getOrNull()
-                } }.awaitAll().filterNotNull()
-            }
+            val seasons = loadSeasons(id, seasonNumbers, lease)
             val credits = details.optJSONObject("credits") ?: JSONObject()
             val aggregateCredits = details.optJSONObject("aggregate_credits") ?: JSONObject()
             val crew = aggregateCredits.array("crew").ifEmpty { credits.array("crew") }
@@ -320,33 +452,56 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
                     person(member, character)
                 }
                 .filter { it.name.isNotBlank() }
+            val images = details.optJSONObject("images") ?: JSONObject()
+            fun artwork(field: String, group: String, size: String): String =
+                imageUrl(details.optString(field), size)
+                    .ifBlank { imageUrl(match.optString(field), size) }
+                    .ifBlank { images.array(group).firstNotNullOfOrNull { item ->
+                        imageUrl(item.optString("file_path"), size).takeIf(String::isNotBlank)
+                    }.orEmpty() }
             val result = TmdbTvMetadata(
-                title = details.optString("name").ifBlank { match.optString("name") },
-                originalTitle = details.optString("original_name"),
+                title = details.optString(if (isMovie) "title" else "name").ifBlank { match.optString(if (isMovie) "title" else "name") },
+                originalTitle = details.optString(if (isMovie) "original_title" else "original_name"),
                 overview = details.optString("overview"),
-                year = details.optString("first_air_date").take(4),
-                posterUrl = imageUrl(details.optString("poster_path"), "w500"),
-                backdropUrl = imageUrl(details.optString("backdrop_path"), "w1280"),
+                year = details.optString(if (isMovie) "release_date" else "first_air_date").take(4),
+                posterUrl = artwork("poster_path", "posters", "w500"),
+                backdropUrl = artwork("backdrop_path", "backdrops", "w1280"),
                 rating = details.optDouble("vote_average", 0.0),
                 genres = details.array("genres").map { it.optString("name") }.filter(String::isNotBlank),
-                runtimeMinutes = details.optJSONArray("episode_run_time")
+                runtimeMinutes = if (isMovie) details.optInt("runtime").takeIf { it > 0 } else details.optJSONArray("episode_run_time")
                     ?.takeIf { it.length() > 0 }?.optInt(0)?.takeIf { it > 0 },
                 directors = directors,
                 cast = cast,
-                seasons = seasons
+                seasons = seasons,
+                isMovie = isMovie,
+                tmdbId = id,
+                missingSeasons = seasonNumbers - seasons.map { it.number }.toSet()
             )
-            if (!commitCacheForLease(lease, cacheKey, result.toJson().toString(), now)) return@withContext null
-            result
+            result.takeIf { storeDetails(lease, cacheKey, it, generation) }
         }
     }
+
+    private fun storeDetails(lease: TmdbSettingsStore.TokenLease, key: String, metadata: TmdbTvMetadata, generation: Long): Boolean =
+        synchronized(TmdbAccessGate.lock) {
+            generation == clearGeneration && commitCacheForLease(
+                lease, key, metadata.toJson().put("artworkFingerprint", lease.cacheFingerprint).toString(), System.currentTimeMillis()
+            )
+        }
+
+    private suspend fun loadSeasons(id: Int, numbers: List<Int>, lease: TmdbSettingsStore.TokenLease): List<TmdbSeasonMetadata> =
+        coroutineScope {
+            numbers.map { number -> async {
+                try { readSeason(id, number, lease.token, lease) }
+                catch (cancelled: CancellationException) { throw cancelled }
+                catch (_: Exception) { null }
+            } }.awaitAll().filterNotNull()
+        }
 
     private fun cacheRetentionMillis(): Long =
         settings.cacheRetentionDays * MILLIS_PER_DAY
 
     private fun configuredLanguage(): String = settings.cloudSetting("hub.tmdb_language")
         ?.takeIf { it.matches(Regex("[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})*")) } ?: "zh-CN"
-
-    private fun includeAdultContent(): Boolean = settings.cloudSetting("hub.include_adult") == "true"
 
     private fun readSeason(tvId: Int, seasonNumber: Int, token: String, lease: TmdbSettingsStore.TokenLease): TmdbSeasonMetadata {
         val data = request("tv/$tvId/season/$seasonNumber", token, mapOf("language" to lease.language), lease)
@@ -371,6 +526,11 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
 
     private fun request(path: String, token: String, parameters: Map<String, String>, lease: TmdbSettingsStore.TokenLease? = null): JSONObject {
         if (lease != null) check(settings.leaseIsCurrent(lease)) { "TMDB 设置已变更" }
+        fetchResponse?.let { fetch ->
+            val result = fetch(path, parameters)
+            if (lease != null) check(settings.leaseIsCurrent(lease)) { "TMDB 设置已变更" }
+            return result
+        }
         val builder = android.net.Uri.parse("https://api.themoviedb.org/3/").buildUpon()
         path.split('/').filter(String::isNotBlank).forEach { builder.appendPath(it) }
         parameters.forEach { (key, value) -> builder.appendQueryParameter(key, value) }
@@ -400,9 +560,13 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
         }
     }
 
+    private fun preferredType(video: RemoteVideo): String =
+        if (Regex("剧集|电视剧|连续剧|[日韩美泰网]剧|短剧|番剧|动漫|动画|series|season|\\btv\\b|第\\s*\\d+\\s*季|\\bs\\d{1,2}\\b", RegexOption.IGNORE_CASE)
+                .containsMatchIn("${video.category} ${video.title}")) "tv" else "movie"
+
     private fun matchScore(video: RemoteVideo, candidate: JSONObject): Int {
         val query = normalize(video.title)
-        val names = listOf(candidate.optString("name"), candidate.optString("original_name"))
+        val names = listOf("name", "original_name", "title", "original_title").map(candidate::optString)
             .map(::normalize).filter(String::isNotBlank)
         val titleScore = names.maxOfOrNull { name ->
             when {
@@ -413,7 +577,7 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
             }
         } ?: 0
         val sourceYear = video.year.take(4).toIntOrNull()
-        val tmdbYear = candidate.optString("first_air_date").take(4).toIntOrNull()
+        val tmdbYear = candidate.optString("first_air_date").ifBlank { candidate.optString("release_date") }.take(4).toIntOrNull()
         val yearPenalty = if (sourceYear != null && tmdbYear != null) (kotlin.math.abs(sourceYear - tmdbYear) * 3).coerceAtMost(30) else 0
         return titleScore - yearPenalty + candidate.optDouble("popularity", 0.0).toInt().coerceAtMost(4)
     }
@@ -425,7 +589,7 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
     )
 
     private fun imageUrl(path: String, size: String): String =
-        path.takeIf(String::isNotBlank)?.let { "https://image.tmdb.org/t/p/$size/${it.removePrefix("/")}" }.orEmpty()
+        path.takeIf { it.startsWith("/") && it.length > 1 }?.let { "https://image.tmdb.org/t/p/$size/${it.removePrefix("/")}" }.orEmpty()
 
     private fun normalize(value: String): String = value.lowercase()
         .replace(Regex("第\\s*\\d+\\s*季|s\\d{1,2}(?:e\\d{1,3})?"), "")
@@ -450,6 +614,9 @@ class TmdbMetadataRepository(private val settings: TmdbSettingsStore) {
 
 private fun TmdbTvMetadata.toJson(): JSONObject = JSONObject().apply {
     put("title", title)
+    put("isMovie", isMovie)
+    put("tmdbId", tmdbId ?: JSONObject.NULL)
+    put("missingSeasons", JSONArray(missingSeasons))
     put("originalTitle", originalTitle)
     put("overview", overview)
     put("year", year)
@@ -501,6 +668,11 @@ private fun TmdbTvMetadata.toJson(): JSONObject = JSONObject().apply {
 
 private fun JSONObject.toTmdbTvMetadata(): TmdbTvMetadata = TmdbTvMetadata(
     title = optString("title"),
+    isMovie = optBoolean("isMovie"),
+    tmdbId = optInt("tmdbId").takeIf { it > 0 },
+    missingSeasons = optJSONArray("missingSeasons")?.let { numbers ->
+        (0 until numbers.length()).mapNotNull { numbers.optInt(it).takeIf { number -> number > 0 } }
+    }.orEmpty(),
     originalTitle = optString("originalTitle"),
     overview = optString("overview"),
     year = optString("year"),
@@ -543,3 +715,18 @@ private fun JSONArray?.objectValues(): List<JSONObject> {
     if (this == null) return emptyList()
     return buildList { for (index in 0 until length()) optJSONObject(index)?.let(::add) }
 }
+
+internal fun TmdbTvMetadata.artworkUrls(): List<String> = buildList {
+    add(backdropUrl)
+    add(posterUrl)
+    seasons.forEach { season ->
+        add(season.posterUrl)
+        season.episodes.forEach { add(it.stillUrl) }
+    }
+    cast.forEach { add(it.profileUrl) }
+    directors.forEach { add(it.profileUrl) }
+}.filter(String::isNotBlank).distinct()
+
+private fun sha256(value: String): String =
+    MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }

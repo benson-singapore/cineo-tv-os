@@ -163,7 +163,7 @@ internal fun decodeHubVideo(key: String, payload: JSONObject, sources: List<Vide
 
 /** Local-first MacCMS API source configuration and discovery. */
 class MacCmsRepository(context: Context) {
-    private val database = CineoDatabase(context.applicationContext)
+    internal val database = CineoDatabase(context.applicationContext)
     private val legacyPreferences = context.getSharedPreferences("cineo_tv_sources", Context.MODE_PRIVATE)
 
     init {
@@ -269,6 +269,53 @@ class MacCmsRepository(context: Context) {
     fun watchRecord(video: RemoteVideo): WatchRecord? =
         watchHistory().firstOrNull { sameHistoryVideo(it.video, video) }
 
+    internal enum class WatchDeletion { QUEUED, LOCAL_ONLY, UNVERIFIED, CHANGED }
+
+    internal fun removeWatchRecord(record: WatchRecord, binding: String?): Pair<WatchDeletion, String?> {
+        val video = record.video
+        val source = sources().firstOrNull { it.id == video.sourceId }
+            ?: return WatchDeletion.UNVERIFIED to null
+        if (video.id.startsWith("orbit:") || video.remoteId.isBlank() || video.remoteId.startsWith("orbit:")) {
+            return WatchDeletion.UNVERIFIED to null
+        }
+        val key = runCatching { historySyncKey(video) }.getOrNull()
+            ?: return WatchDeletion.UNVERIFIED to null
+        val payload = JSONObject().put("cineo_history_delete", 1).put("source_api", source.api).put("remote_id", video.remoteId)
+        val db = database.writableDatabase
+        db.beginTransaction()
+        try {
+            val current = watchHistory().firstOrNull { it.video.id == video.id }
+            if (current != record) return WatchDeletion.CHANGED to null
+            val related = database.readSyncOutbox(Int.MAX_VALUE).filter {
+                it.entity in setOf("history", "progress") && watchFilmKey(it.key) == key
+            }
+            val confirmedAt = database.readSyncState("watch_confirmed:$key").toLongOrNull()
+            val baseline = database.readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
+            val generation = database.readSyncState("generation", "0").toLongOrNull()
+            val trustedCurrentProgress = related.any {
+                !it.deleted && it.updatedAt == record.updatedAt && it.generation == generation &&
+                    (it.baselineAt ?: -1) >= baseline && hasTrustedWatchIdentity(it)
+            }
+            val known = if (binding == null) progressSyncKey(record) != null
+                else database.bindingMatches(binding) && (confirmedAt == record.updatedAt || trustedCurrentProgress)
+            if (!known || related.any { !hasTrustedWatchIdentity(it) || it.updatedAt > record.updatedAt }) {
+                return WatchDeletion.UNVERIFIED to null
+            }
+            val at = maxOf(System.currentTimeMillis(), record.updatedAt + 1)
+            if (db.delete(WATCH_HISTORY_TABLE, "video_id = ? AND updated_at = ?", arrayOf(video.id, record.updatedAt.toString())) != 1) {
+                return WatchDeletion.CHANGED to null
+            }
+            db.delete("episode_progress", "video_id = ? AND updated_at <= ?", arrayOf(video.id, at.toString()))
+            database.removeSyncOutbox(related)
+            db.delete("sync_state", "state_key IN (?, ?)", arrayOf("watch_confirmed:$key", "watch_snapshot_hold:$key"))
+            if (binding != null) database.enqueueSyncEnvelope("history", key, at, true, payload.toString())
+            db.setTransactionSuccessful()
+            return if (binding != null) WatchDeletion.QUEUED to key else WatchDeletion.LOCAL_ONLY to null
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     private fun removeDuplicateWatchHistory(){
         val db = database.writableDatabase
         db.beginTransaction()
@@ -356,6 +403,9 @@ class MacCmsRepository(context: Context) {
         if (listOfNotNull(existingHistory, existingProgress).any {
                 !hasTrustedWatchIdentity(it) || it.updatedAt > record.updatedAt
             }) return false
+        if (record.positionMs > 0 && existingHistory != null && isVerifiedHistoryDeletion(existingHistory) &&
+            record.updatedAt > existingHistory.updatedAt
+        ) database.removeSyncOutbox(listOf(existingHistory))
         database.writeEpisodeProgress(progressKey, record.video.id, payload.toString(), record.updatedAt)
         database.enqueueSyncEnvelope("progress", progressKey, record.updatedAt, false, payload.toString())
         return true
@@ -538,6 +588,10 @@ class MacCmsRepository(context: Context) {
         val queued = database.readSyncOutboxItem(envelope.entity, envelope.key)
         if (queued != null && compareSyncState(queued.copy(deviceId = localDeviceId), envelope) > 0) return
 
+        val filmKey = watchFilmKey(envelope.key)
+        val deletion = filmKey?.let { database.readSyncOutboxItem("history", it) }?.takeIf(::isVerifiedHistoryDeletion)
+        if (deletion != null && !envelope.deleted && envelope.updatedAt <= deletion.updatedAt) return
+
         if (envelope.entity == "progress") {
             val localEpisode = database.readEpisodeProgress(envelope.key)
             if (localEpisode != null && compareSyncState(localEpisode.copy(deviceId = localDeviceId), envelope) > 0) {
@@ -562,7 +616,12 @@ class MacCmsRepository(context: Context) {
                 if (!isSnapshot && isCurrentOutbox(queued)) enqueueWatchSync(localRecord)
                 return
             }
-            if (localRecord != null) database.writableDatabase.delete(WATCH_HISTORY_TABLE, "video_id = ?", arrayOf(localRecord.video.id))
+            if (localRecord != null) {
+                val db = database.writableDatabase
+                db.delete(WATCH_HISTORY_TABLE, "video_id = ?", arrayOf(localRecord.video.id))
+                db.delete("episode_progress", "video_id = ? AND updated_at <= ?",
+                    arrayOf(localRecord.video.id, envelope.updatedAt.toString()))
+            }
             return
         }
 

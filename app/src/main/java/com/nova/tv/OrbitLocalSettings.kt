@@ -7,15 +7,20 @@ import java.security.MessageDigest
 import android.os.SystemClock
 
 /** Per-device choices and last successfully retrieved plugin list, scoped to a binding. */
-internal class OrbitLocalSettings(context: Context, private val credentials: DeviceCredentialStore) {
+internal class OrbitLocalSettings(
+    context: Context,
+    private val credentials: DeviceCredentialStore,
+    private val elapsedRealtime: () -> Long = SystemClock::elapsedRealtime,
+) {
     private val prefs = context.applicationContext.getSharedPreferences("orbit_local_settings", Context.MODE_PRIVATE)
-    private var unlockedUntil = 0L
+    private var passwordVerified = false
+    private var leftOrbitAt: Long? = null
     var enabled: Boolean
         get() = prefs.getBoolean("orbit_enabled", true)
-        set(value) { prefs.edit().putBoolean("orbit_enabled", value).apply(); unlockedUntil = 0L }
+        set(value) { prefs.edit().putBoolean("orbit_enabled", value).apply(); clearVerification() }
     var timeoutMinutes: Int
         get() = prefs.getInt("password_timeout", 5).coerceIn(1, 60)
-        set(value) { prefs.edit().putInt("password_timeout", value.coerceIn(1, 60)).apply(); unlockedUntil = 0L }
+        set(value) { prefs.edit().putInt("password_timeout", value.coerceIn(1, 60)).apply(); clearVerification() }
     private val passwordFile = java.io.File(context.applicationContext.filesDir, "orbit-password.v1")
     private val passwords = OrbitPasswordStore(
         readRecord = { if (passwordFile.exists()) passwordFile.readText(Charsets.UTF_8) else null },
@@ -27,16 +32,36 @@ internal class OrbitLocalSettings(context: Context, private val credentials: Dev
         }
     )
     val hasPassword get() = passwords.hasPassword
-    fun unlocked() = !hasPassword || SystemClock.elapsedRealtime() < unlockedUntil
+    fun unlocked(): Boolean {
+        if (!hasPassword) return true
+        if (!passwordVerified) return false
+        val leftAt = leftOrbitAt ?: return true
+        return elapsedRealtime() - leftAt < timeoutMinutes * 60_000L
+    }
+
+    fun enterOrbit() {
+        leftOrbitAt = null
+    }
+
+    fun leaveOrbit() {
+        if (passwordVerified && leftOrbitAt == null) leftOrbitAt = elapsedRealtime()
+    }
+
+    private fun clearVerification() {
+        passwordVerified = false
+        leftOrbitAt = null
+    }
+
     fun verify(password: String) = passwords.verify(password)
     fun unlock(password: String): Boolean {
         if (!hasPassword || !verify(password)) return false
-        unlockedUntil = SystemClock.elapsedRealtime() + timeoutMinutes * 60_000L
+        passwordVerified = true
+        leftOrbitAt = null
         return true
     }
     fun setPassword(password: String): Boolean {
         if (!passwords.save(password)) return false
-        unlockedUntil = 0L
+        clearVerification()
         return true
     }
     fun bindingScope(): String? = scope()

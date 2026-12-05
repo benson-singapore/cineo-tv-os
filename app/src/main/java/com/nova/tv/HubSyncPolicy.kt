@@ -148,7 +148,7 @@ internal fun quarantineRestoreError(record: QuarantinedSyncRecord): String? {
  * Retain them for explicit resolution rather than sending or discarding them. */
 internal fun hasTrustedWatchIdentity(item: SyncEnvelope): Boolean {
     if (item.entity !in setOf("history", "progress")) return true
-    if (item.deleted) return false
+    if (item.deleted) return isVerifiedHistoryDeletion(item)
     val payload = item.payload ?: return false
     if (payload["cineo_index_base"] != 0) return false
     val sourceApi = payload["source_api"] as? String ?: return false
@@ -159,6 +159,15 @@ internal fun hasTrustedWatchIdentity(item: SyncEnvelope): Boolean {
     val videoKey = runCatching { "${hubSourceKey(sourceApi)}:${syncEncode(vod)}" }.getOrNull() ?: return false
     return if (item.entity == "history") item.key == videoKey
         else item.key == watchProgressSyncKey(videoKey, line, PlaybackEpisode("", "", index))
+}
+
+internal fun isVerifiedHistoryDeletion(item: SyncEnvelope): Boolean {
+    if (item.entity != "history" || !item.deleted) return false
+    val payload = item.payload ?: return false
+    if (payload["cineo_history_delete"] != 1) return false
+    val api = payload["source_api"] as? String ?: return false
+    val remote = (payload["remote_id"] as? String)?.takeIf { it.isNotBlank() && !it.startsWith("orbit:") } ?: return false
+    return runCatching { item.key == "${hubSourceKey(api)}:${syncEncode(remote)}" && item.key.length <= 1024 }.getOrDefault(false)
 }
 
 // Preserve uncertain old entries and prevent a different key for the same

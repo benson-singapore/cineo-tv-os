@@ -118,6 +118,7 @@ class CineoDatabase(context: Context) : SQLiteOpenHelper(
             })
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        TmdbAccessGate.notifyChanged()
     }
 
     /** Finish only after credentials were durably saved; writes during the gap are quarantined. */
@@ -135,6 +136,7 @@ class CineoDatabase(context: Context) : SQLiteOpenHelper(
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        TmdbAccessGate.notifyChanged()
     }
 
     internal fun bindingMatches(instance: String): Boolean = instance.isNotBlank() && instance != "legacy" &&
@@ -313,6 +315,35 @@ class CineoDatabase(context: Context) : SQLiteOpenHelper(
         )
     }
 
+    internal fun installWatchSnapshotBaseline(
+        generation: Long,
+        at: Long,
+        snapshot: List<SyncEnvelope>,
+        applySnapshot: () -> Unit,
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            // Queue ownership is assigned by this SQLite baseline. Device
+            // preferences may still describe the prior generation after a crash.
+            val oldGeneration = readSyncState("generation", "0").toLongOrNull() ?: 0L
+            val previousBaseline = readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
+            val pending = readSyncOutbox(Int.MAX_VALUE, oldGeneration, previousBaseline).filter(::isVerifiedHistoryDeletion)
+            val latest = snapshot.filter { it.entity in setOf("history", "progress") && !it.deleted }
+                .groupingBy { watchFilmKey(it.key) }.fold(0L) { existing, item -> maxOf(existing, item.updatedAt) }
+            writeSyncState(mapOf("generation" to generation.toString(), "baseline_at" to at.toString()))
+            for (deletion in pending) {
+                removeSyncOutbox(listOf(deletion))
+                if ((latest[deletion.key] ?: 0L) <= deletion.updatedAt) {
+                    enqueueSyncEnvelope("history", deletion.key, deletion.updatedAt, true,
+                        org.json.JSONObject(deletion.payload!!).toString(), generation, at)
+                }
+            }
+            applySnapshot()
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
+    }
+
     internal fun removeSyncOutbox(envelopes: List<SyncEnvelope>) {
         val db = writableDatabase
         db.beginTransaction()
@@ -349,10 +380,15 @@ class CineoDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete("sync_state", "state_key LIKE ? OR state_key LIKE ?", arrayOf("watch_confirmed:%", "watch_snapshot_hold:%"))
     }
 
-    internal fun invalidateHubSettings(revoked: Boolean = false) = synchronized(TmdbAccessGate.lock) {
+    internal fun invalidateHubSettings(revoked: Boolean = false, refreshProof: Pair<String, String>? = null) = synchronized(TmdbAccessGate.lock) {
         val db = writableDatabase
         db.beginTransaction()
         try {
+            if (revoked) {
+                db.delete("sync_state", "state_key IN (?, ?)", arrayOf("tmdb_refresh_scope", "tmdb_refresh_fingerprint"))
+            } else if (refreshProof != null && readSyncState("tmdb_refresh_scope").isEmpty()) {
+                writeSyncState(mapOf("tmdb_refresh_scope" to refreshProof.first, "tmdb_refresh_fingerprint" to refreshProof.second))
+            }
             val epoch = java.util.UUID.randomUUID().toString()
             val state = if (revoked) mapOf("hub_settings_ready" to "", "device_revoked" to "1", "hub_settings_epoch" to epoch)
                 else mapOf("hub_settings_ready" to "", "hub_settings_epoch" to epoch)
@@ -363,6 +399,7 @@ class CineoDatabase(context: Context) : SQLiteOpenHelper(
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        TmdbAccessGate.notifyChanged()
     }
 
     internal fun applyHubSettings(binding: String, values: Map<String, String>) = synchronized(TmdbAccessGate.lock) {
@@ -383,6 +420,7 @@ class CineoDatabase(context: Context) : SQLiteOpenHelper(
             }
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
+        TmdbAccessGate.notifyChanged()
     }
 
     fun clearHubManagedSettings() {
@@ -482,8 +520,34 @@ class CineoDatabase(context: Context) : SQLiteOpenHelper(
         writableDatabase.delete(TMDB_METADATA_CACHE_TABLE, "cache_key = ?", arrayOf(cacheKey))
     }
 
-    fun deleteExpiredTmdbMetadataCache(olderThan: Long) {
-        writableDatabase.delete(TMDB_METADATA_CACHE_TABLE, "last_accessed_at < ?", arrayOf(olderThan.toString()))
+    fun expiredTmdbMetadataKeys(olderThan: Long): List<String> = readableDatabase.query(
+        TMDB_METADATA_CACHE_TABLE, arrayOf("cache_key"), "last_accessed_at <= ?",
+        arrayOf(olderThan.toString()), null, null, null
+    ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+
+    fun tmdbMetadataDocuments(): List<String> = readableDatabase.query(
+        TMDB_METADATA_CACHE_TABLE, arrayOf("metadata_json"), null, null, null, null, null
+    ).use { cursor -> buildList { while (cursor.moveToNext()) add(cursor.getString(0)) } }
+
+    internal fun finishTmdbCacheRefresh(currentScope: String?, fingerprint: String?) {
+        val previousScope = readSyncState("tmdb_refresh_scope")
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            if (previousScope.isNotEmpty() && currentScope != null && previousScope != currentScope &&
+                fingerprint == readSyncState("tmdb_refresh_fingerprint")
+            ) {
+                db.execSQL(
+                    """INSERT OR IGNORE INTO tmdb_metadata_cache(cache_key, metadata_json, last_accessed_at)
+                       SELECT ? || substr(cache_key, ?), metadata_json, last_accessed_at
+                       FROM tmdb_metadata_cache WHERE cache_key LIKE ?""",
+                    arrayOf<Any>(currentScope, previousScope.length + 1, "$previousScope:%")
+                )
+                db.delete(TMDB_METADATA_CACHE_TABLE, "cache_key LIKE ?", arrayOf("$previousScope:%"))
+            }
+            db.delete("sync_state", "state_key IN (?, ?)", arrayOf("tmdb_refresh_scope", "tmdb_refresh_fingerprint"))
+            db.setTransactionSuccessful()
+        } finally { db.endTransaction() }
     }
 
     fun clearTmdbMetadataCache() {

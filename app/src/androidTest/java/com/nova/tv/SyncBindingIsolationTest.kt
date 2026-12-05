@@ -14,6 +14,7 @@ import java.util.UUID
 
 private class SyncIsolationContext(base: Context, private val prefix: String) : ContextWrapper(base) {
     override fun getApplicationContext(): Context = this
+    override fun getFilesDir(): File = File(baseContext.cacheDir, "$prefix-files")
     override fun getSharedPreferences(name: String, mode: Int) = baseContext.getSharedPreferences("$prefix-$name", mode)
     override fun getDatabasePath(name: String): File = File(baseContext.cacheDir, "$prefix-$name")
     override fun openOrCreateDatabase(name: String, mode: Int, factory: SQLiteDatabase.CursorFactory?): SQLiteDatabase =
@@ -33,6 +34,7 @@ class SyncBindingIsolationTest {
     @After fun cleanup() {
         db.close()
         SQLiteDatabase.deleteDatabase(context.getDatabasePath("cineo_tv.db"))
+        context.filesDir.deleteRecursively()
     }
 
     @Test fun sameKeySurvivesRebindAndNewRecordIsUploadable() {
@@ -337,6 +339,120 @@ class SyncBindingIsolationTest {
         assertNull(db.readTmdbMetadataCache(repository.cacheKeyForLease(video, second)))
         assertNull(repository.cachedDetails(video))
         assertFalse(repository.commitCacheForLease(refreshed, repository.cacheKeyForLease(video, refreshed), "{}", 3))
+    }
+
+    @Test fun tmdbArtworkAndMetadataRemainAvailableWhileInWatchHistory() = kotlinx.coroutines.runBlocking {
+        val settings = TmdbSettingsStore(context)
+        settings.saveToken("test-token")
+        settings.saveCacheRetentionDays(1)
+        val watched = RemoteVideo("site:1", "site", "Site", "1", "Watched", "韩剧", "2026", "", "", "")
+        val transient = watched.copy(id = "site:2", remoteId = "2", title = "Transient")
+        var history = listOf(WatchRecord(watched.copy(year = ""), "line", PlaybackEpisode("1", ""), 1, 2, 0))
+        val repository = TmdbMetadataRepository(settings) { history }
+        val lease = settings.tokenLease()!!
+        val now = System.currentTimeMillis()
+        val old = now - 172_800_000
+        val watchedPoster = "https://image.tmdb.org/t/p/w500/watched.jpg"
+        val transientPoster = "https://image.tmdb.org/t/p/w500/transient.jpg"
+        for ((video, poster) in listOf(watched to watchedPoster, transient to transientPoster)) {
+            val json = org.json.JSONObject().put("title", video.title).put("posterUrl", poster).put("artworkFingerprint", lease.cacheFingerprint)
+            assertTrue(repository.commitCacheForLease(lease, repository.cacheKeyForLease(video, lease), json.toString(), old))
+            repository.saveArtwork(poster, byteArrayOf(1, 2, 3), repository.artworkAccess()!!)
+        }
+
+        repository.pruneExpiredCache()
+        assertNull(db.readTmdbMetadataCache(repository.cacheKeyForLease(transient, lease)))
+        assertNull(repository.readArtwork(transientPoster, repository.artworkAccess()!!))
+        assertEquals(watchedPoster, repository.loadDetails(watched)?.posterUrl)
+        val reopened = TmdbMetadataRepository(TmdbSettingsStore(context)) { history }
+        assertArrayEquals(byteArrayOf(1, 2, 3), reopened.readArtwork(watchedPoster, reopened.artworkAccess()!!))
+
+        history = emptyList()
+        db.touchTmdbMetadataCache(repository.cacheKeyForLease(watched, lease), old)
+        reopened.pruneExpiredCache()
+        assertNull(reopened.cachedDetails(watched))
+        assertNull(reopened.readArtwork(watchedPoster, reopened.artworkAccess()!!))
+    }
+
+    @Test fun hubRefreshRetryAfterReopenRetainsCacheAndRejectsStaleArtworkAccess() = kotlinx.coroutines.runBlocking {
+        val settings = TmdbSettingsStore(context)
+        val credentials = DeviceCredentialStore(context)
+        val repository = TmdbMetadataRepository(settings)
+        val video = RemoteVideo("site:1", "site", "Site", "1", "Title", "电影", "2026", "", "", "")
+        val poster = "https://image.tmdb.org/t/p/w500/retained.jpg"
+        credentials.save("https://first.example", "device", "device-token")
+        val binding = credentials.bindingInstance
+        db.activateBinding(binding, "device")
+        val data = org.json.JSONObject("""{"tmdb_key":"same"}""")
+        settings.applyCloudValues(binding, data)
+        val previous = settings.tokenLease()!!
+        val previousKey = repository.cacheKeyForLease(video, previous)
+        val previousArtwork = repository.artworkAccess()!!
+        val now = System.currentTimeMillis()
+        assertTrue(repository.commitCacheForLease(previous, previousKey, """{"title":"Cached"}""", now))
+        assertTrue(repository.saveArtwork(poster, byteArrayOf(4), previousArtwork))
+
+        val revision = TmdbAccessGate.revision.value
+        settings.beginCloudRefresh(binding)
+        assertTrue(TmdbAccessGate.revision.value > revision)
+        assertNull(repository.cachedDetails(video))
+        assertNull(repository.readArtwork(poster, previousArtwork))
+        assertFalse(repository.saveArtwork(poster, byteArrayOf(5), previousArtwork))
+        settings.database.close()
+
+        val reopenedSettings = TmdbSettingsStore(context)
+        val reopened = TmdbMetadataRepository(reopenedSettings)
+        reopenedSettings.beginCloudRefresh(binding)
+        reopenedSettings.applyRefreshedCloudValues(binding, data)
+        val refreshed = reopenedSettings.tokenLease()!!
+        assertFalse(reopenedSettings.leaseIsCurrent(previous))
+        assertNull(db.readTmdbMetadataCache(previousKey))
+        assertEquals(now, db.readTmdbMetadataCache(reopened.cacheKeyForLease(video, refreshed))?.second)
+        assertEquals("Cached", reopened.loadDetails(video)?.title)
+        assertArrayEquals(byteArrayOf(4), reopened.readArtwork(poster, reopened.artworkAccess()!!))
+
+        reopenedSettings.beginCloudRefresh(binding)
+        reopenedSettings.applyRefreshedCloudValues(binding, org.json.JSONObject("""{"tmdb_key":"changed"}"""))
+        assertNull(reopened.cachedDetails(video))
+        assertNull(reopened.readArtwork(poster, reopened.artworkAccess()!!))
+    }
+
+    @Test fun distinctSourceItemsCacheSeparatelyAndOnlyFailedSeasonsAreRetried() = kotlinx.coroutines.runBlocking {
+        val settings = TmdbSettingsStore(context)
+        settings.saveToken("test-token")
+        val first = RemoteVideo("site:1", "site", "Site", "1", "Repeat 第1季", "韩剧", "2026", "", "", "")
+        val second = first.copy(id = "site:2", remoteId = "2", title = "Repeat 第2季")
+        val third = second.copy(id = "site:3", remoteId = "3")
+        var failSeasonTwo = true
+        val calls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val repository = TmdbMetadataRepository(settings, fetchResponse = { path, _ ->
+            calls.add(path)
+            when (path) {
+                "search/tv" -> org.json.JSONObject("""{"results":[{"id":23,"name":"Repeat","first_air_date":"2026-01-01"}]}""")
+                "tv/23" -> org.json.JSONObject("""{"name":"Repeat","seasons":[{"season_number":1},{"season_number":2}]}""")
+                "tv/23/season/1" -> org.json.JSONObject("""{"name":"Season 1","episodes":[]}""")
+                "tv/23/season/2" -> {
+                    if (failSeasonTwo) error("Temporary season failure")
+                    org.json.JSONObject("""{"name":"Season 2","episodes":[{"episode_number":1,"still_path":"/ep.jpg"}]}""")
+                }
+                else -> error("Unexpected endpoint")
+            }
+        })
+
+        assertEquals(listOf(2), repository.loadDetails(first)?.missingSeasons)
+        assertEquals(listOf(1), repository.cachedDetails(first)?.seasons?.map { it.number })
+        assertNull(repository.cachedDetails(second))
+        assertNull(repository.cachedDetails(third))
+
+        calls.clear()
+        failSeasonTwo = false
+        val repaired = repository.loadDetails(first)!!
+        assertTrue(repaired.missingSeasons.isEmpty())
+        assertEquals(listOf("tv/23/season/2"), calls.toList())
+        assertEquals("https://image.tmdb.org/t/p/w780/ep.jpg", repaired.seasons.last().episodes.single().stillUrl)
+        assertTrue(repository.cachedDetails(first)!!.missingSeasons.isEmpty())
+        assertNotNull(repository.loadDetails(second))
+        assertNotNull(repository.loadDetails(third))
     }
 
     @Test fun cacheCommitWaitingBehindRevocationIsRejected() {

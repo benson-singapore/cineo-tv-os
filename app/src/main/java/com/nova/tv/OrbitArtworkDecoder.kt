@@ -7,20 +7,36 @@ import javax.crypto.spec.SecretKeySpec
 
 /** Matches the site's crypto-image-worker.js; credentials are UTF-8, not hex. */
 internal object OrbitArtworkDecoder {
-    private val hosts = setOf("pic.qnlycc.cn", "pic.drleao.cn", "new.drleao.cn", "image.drleao.cn", "pic.aluxvl.cn", "aihuangdou.com", "new2.drleao.cn")
+    private val legacyWebpHosts = setOf(
+        "pic.drleao.cn", "new.drleao.cn", "image.drleao.cn", "pic.aluxvl.cn", "aihuangdou.com"
+    )
+    private val currentWebpHosts = setOf(
+        "pic.adjykj.com", "new.adjykj.com", "image.adjykj.com", "pic.aluxvl.cn", "aihuangdou.com", "huangguoai.com"
+    )
+    private val hosts = legacyWebpHosts + currentWebpHosts + setOf(
+        "pic.qnlycc.cn", "new2.drleao.cn", "new2.adjykj.com"
+    )
 
     fun supports(url: String): Boolean = runCatching {
         val uri = URI(url)
         uri.scheme in setOf("http", "https") && uri.host?.lowercase() in hosts && uri.userInfo == null
     }.getOrDefault(false)
 
-    fun webpFallback(url: String): String? = runCatching {
+    fun webpFallbacks(url: String): List<String> = runCatching {
         val uri = URI(url)
-        if (!supports(url) || uri.host.equals("pic.qnlycc.cn", true) || uri.host.equals("new2.drleao.cn", true) ||
-            uri.rawPath.startsWith("/static/") ||
-            !Regex("\\.(jpe?g|png|bmp)$", RegexOption.IGNORE_CASE).containsMatchIn(uri.rawPath)) null
-        else "https://new2.drleao.cn${uri.rawPath}.webp"
-    }.getOrNull()
+        val host = uri.host?.lowercase()
+        val path = uri.rawPath.orEmpty()
+        if (!supports(url) || path.startsWith("/static/") ||
+            !Regex("\\.(jpe?g|png|bmp)$", RegexOption.IGNORE_CASE).containsMatchIn(path)
+        ) return@runCatching emptyList()
+        // The current mirror skips first-party /upload/ files. Older
+        // Huangtao links can still use their legacy mirror for these paths.
+        val firstPartyUpload = host in setOf("aihuangdou.com", "huangguoai.com") && path.startsWith("/upload/")
+        buildList {
+            if (host in currentWebpHosts && !firstPartyUpload) add("https://new2.adjykj.com$path.webp")
+            if (host in legacyWebpHosts) add("https://new2.drleao.cn$path.webp")
+        }
+    }.getOrDefault(emptyList())
 
     fun decrypt(bytes: ByteArray): ByteArray {
         require(bytes.isNotEmpty())

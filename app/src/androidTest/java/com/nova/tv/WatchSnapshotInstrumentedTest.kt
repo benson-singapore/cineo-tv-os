@@ -4,6 +4,19 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.database.DatabaseErrorHandler
 import android.database.sqlite.SQLiteDatabase
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
@@ -12,6 +25,7 @@ import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
+import org.junit.Rule
 import org.junit.Assume.assumeTrue
 import java.util.UUID
 
@@ -62,8 +76,8 @@ class WatchSnapshotInstrumentedTest {
     }
     private fun count(table: String, where: String = "1", args: Array<String> = emptyArray()): Int =
         db.readableDatabase.rawQuery("SELECT COUNT(*) FROM $table WHERE $where", args).use { it.moveToFirst(); it.getInt(0) }
-    private fun page(items: List<SyncEnvelope> = emptyList(), next: Long = 10, more: Boolean = false): HubHttpReply {
-        val data = JSONObject().put("generation", 1).put("snapshot_seq", 10).put("next_seq", next)
+    private fun page(items: List<SyncEnvelope> = emptyList(), next: Long = 10, more: Boolean = false, generation: Long = 1): HubHttpReply {
+        val data = JSONObject().put("generation", generation).put("snapshot_seq", 10).put("next_seq", next)
             .put("has_more", more).put("items", JSONArray().apply { items.forEach { put(it.toJson()) } })
         return HubHttpReply(200, HubEnvelopeResult(true, data, null), null)
     }
@@ -77,9 +91,101 @@ class WatchSnapshotInstrumentedTest {
         require(hub.startsWith("http://10.0.2.2:")) { "Only isolated emulator host Hub is allowed" }
         val binding = engine.bind(hub, pin)
         assertTrue("binding failed: $binding", engine.credentials.isBound)
+        if (args.getString("testDeleteOnly") == "true") {
+            val record = requireNotNull(repo.watchRecord(video("42")))
+            assertEquals(MacCmsRepository.WatchDeletion.QUEUED, engine.deleteWatchRecord(record))
+            kotlinx.coroutines.withTimeout(10_000) {
+                while (db.readSyncOutboxItem("history", key("42")) != null) kotlinx.coroutines.delay(100)
+            }
+            assertNull(repo.watchRecord(video("42")))
+            return@runBlocking
+        }
         val progress = save("42")
         engine.syncAfterPlaybackPause(progress.key)
         assertNull("progress was not accepted by Hub", db.readSyncOutboxItem("progress", progress.key))
+    }
+
+    @Test fun verifiedDeletionClearsLocalEpisodesAndSurvivesOfflineSnapshotRebuild() = runBlocking {
+        val oldProgress = save("delete")
+        repo.saveWatchProgress(video("delete"), "A", episode.copy(lineEpisodeIndex = 1), 15_000, 90_000)
+        val selected = requireNotNull(repo.watchRecord(video("delete")))
+        val (result, deletedKey) = repo.removeWatchRecord(selected, "snapshot-test-binding")
+        assertEquals(MacCmsRepository.WatchDeletion.QUEUED, result)
+        assertEquals(key("delete"), deletedKey)
+        assertNull(repo.watchRecord(video("delete")))
+        assertEquals(0, count("episode_progress", "video_id=?", arrayOf(video("delete").id)))
+        val deletion = db.readSyncOutbox().single()
+        assertTrue(isVerifiedHistoryDeletion(deletion))
+        assertTrue(deletion.toJson().optBoolean("deleted"))
+        assertTrue(deletion.toJson().isNull("payload"))
+        repo.applyRemoteSyncEnvelopes(listOf(oldProgress), "snapshot-test-device")
+        assertNull(repo.watchRecord(video("delete")))
+
+        engine.rebuildSnapshot(SyncTrigger.MANUAL_PULL) { _, _, _, _ -> page(listOf(oldProgress)) }
+        val rebased = db.readSyncOutbox().single()
+        assertEquals(deletion.updatedAt, rebased.updatedAt)
+        assertEquals(1L, rebased.generation)
+        assertNull(repo.watchRecord(video("delete")))
+
+        val newerProgress = oldProgress.copy(updatedAt = deletion.updatedAt + 1)
+        engine.rebuildSnapshot(SyncTrigger.MANUAL_PULL) { _, _, _, _ -> page(listOf(newerProgress)) }
+        assertNull(db.readSyncOutboxItem("history", key("delete")))
+        assertEquals(newerProgress.updatedAt, repo.watchRecord(video("delete"))?.updatedAt)
+    }
+
+    @Test fun pendingDeletionRebasesAgainAfterSqliteCommitWithoutDeviceCursorWrite() = runBlocking {
+        val remoteProgress = save("restart")
+        val record = requireNotNull(repo.watchRecord(video("restart")))
+        val binding = "snapshot-test-binding"
+        assertEquals(MacCmsRepository.WatchDeletion.QUEUED, repo.removeWatchRecord(record, binding).first)
+        val queued = db.readSyncOutbox().single()
+        val previousDeviceGeneration = engine.credentials.generation
+
+        try {
+            db.installWatchSnapshotBaseline(7, 20, listOf(remoteProgress)) { error("interrupted during snapshot application") }
+            fail("Expected snapshot application to abort")
+        } catch (_: IllegalStateException) {
+            assertEquals("0", db.readSyncState("generation"))
+            assertEquals(queued, db.readSyncOutbox().single())
+        }
+
+        repo.database.installWatchSnapshotBaseline(7, 20, listOf(remoteProgress)) {
+            repo.applyRemoteSyncEnvelopes(listOf(remoteProgress), "snapshot-test-device", isSnapshot = true)
+        }
+        assertEquals(7L, db.readSyncOutbox().single().generation)
+        assertEquals(previousDeviceGeneration, engine.credentials.generation)
+
+        db.close()
+        repo.database.close()
+        db = CineoDatabase(context)
+        repo = MacCmsRepository(context)
+        engine = HubSyncEngine(context, repo, TmdbSettingsStore(context))
+        engine.rebuildSnapshot(SyncTrigger.MANUAL_PULL) { known, _, _, _ ->
+            assertEquals(previousDeviceGeneration, known)
+            page(listOf(remoteProgress), generation = 8)
+        }
+        val newBaseline = db.readSyncState("baseline_at").toLong()
+        val available = db.readSyncOutbox(Int.MAX_VALUE, engine.credentials.generation, newBaseline).single()
+        assertEquals(8L, available.generation)
+        assertEquals(queued.updatedAt, available.updatedAt)
+        assertTrue(isVerifiedHistoryDeletion(available))
+        assertNull(repo.watchRecord(video("restart")))
+    }
+
+    @Test fun ambiguousHistoryIsPreservedAndDoesNotBlockUnrelatedDeletion() {
+        save("legacy")
+        val legacy = requireNotNull(repo.watchRecord(video("legacy")))
+        db.clearSyncOutbox()
+        db.enqueueSyncEnvelope("history", key("legacy"), legacy.updatedAt, true, null)
+        save("verified")
+        val verified = requireNotNull(repo.watchRecord(video("verified")))
+
+        assertEquals(MacCmsRepository.WatchDeletion.UNVERIFIED, repo.removeWatchRecord(legacy, "snapshot-test-binding").first)
+        assertEquals(legacy, repo.watchRecord(legacy.video))
+        assertEquals(MacCmsRepository.WatchDeletion.QUEUED, repo.removeWatchRecord(verified, "snapshot-test-binding").first)
+        val (safe, held) = partitionWatchOutbox(db.readSyncOutbox())
+        assertEquals(listOf(key("verified")), safe.map { it.key })
+        assertEquals(listOf(key("legacy")), held.map { it.key })
     }
 
     @Test fun sqliteReconcileDeletesConfirmedButPreservesPendingLegacyAndOrbit() = runBlocking {
@@ -178,4 +284,40 @@ class WatchSnapshotInstrumentedTest {
         assertTrue(db.readSyncState("watch_snapshot_hold:${key("changed")}").isNotBlank())
     }
 
+}
+
+class WatchDeleteScreenTest {
+    @get:Rule val compose = createComposeRule()
+
+    @Test fun cancelKeepsWatchRecordAndConfirmationRemovesIt() {
+        val context = IsolatedDatabaseContext(
+            InstrumentationRegistry.getInstrumentation().targetContext, "watch-delete-${UUID.randomUUID()}"
+        )
+        val repo = MacCmsRepository(context)
+        val source = VideoSource("source", "Test", "https://isolation.example.test/api")
+        val video = RemoteVideo("source:42", source.id, source.name, "42", "测试影片", "电影", "2026", "", "", "")
+        repo.saveSource(source)
+        repo.saveWatchProgress(video, "A", PlaybackEpisode("第 1 集", "https://isolation.example.test/1", 0), 12_000, 90_000)
+        compose.setContent {
+            val entry = remember { FocusRequester() }
+            val menu = remember { FocusRequester() }
+            Box {
+                Box(Modifier.focusRequester(menu).focusable())
+                LocalVideoListScreen(
+                    repository = repo, section = "继续观看", dataRevision = 0,
+                    entryFocusRequester = entry, menuFocusRequester = menu, onOpenDetail = { _, _ -> },
+                    onResume = {}, onDeleteRecord = { repo.removeWatchRecord(it, null).first }
+                )
+            }
+            LaunchedEffect(Unit) { entry.requestFocus() }
+        }
+        val delete = compose.onNodeWithTag("watch-delete-${video.id}")
+        delete.performClick()
+        compose.onNodeWithText("取消").assertIsFocused().performClick()
+        delete.assertIsDisplayed().performClick()
+        compose.onNodeWithTag("watch-delete-confirm").performClick()
+        compose.onNodeWithText("还没有继续观看的影片").assertIsDisplayed()
+        assertNull(repo.watchRecord(video))
+        context.deleteDatabase("cineo_tv.db")
+    }
 }
