@@ -210,6 +210,8 @@ private fun NovaHome(
             .mapNotNull { label -> destinations.firstOrNull { it.label == label } }
     }
     var section by remember { mutableStateOf("首页") }
+    var shortDramaSearch by remember { mutableStateOf(false) }
+    LaunchedEffect(section) { if (section != "搜索") shortDramaSearch = false }
     var orbitUnlockRevision by remember { mutableIntStateOf(0) }
     val orbitSettings = orbitRepository.localSettings
     var foreground by remember(lifecycle) { mutableStateOf(lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) }
@@ -284,7 +286,8 @@ private fun NovaHome(
     fun loadPlaybackEpisodes(video: RemoteVideo, lineName: String, currentEpisode: PlaybackEpisode) {
         playbackScope.launch {
             val fullEpisodeList = try {
-                videoRepository.detail(video).lines.firstOrNull { it.name == lineName }?.episodes.orEmpty()
+                videoRepository.detail(video).lines.firstOrNull { it.name == lineName }
+                    ?.let { videoRepository.fillLine(video, it).episodes }.orEmpty()
             } catch (_: Exception) {
                 emptyList()
             }
@@ -314,7 +317,14 @@ private fun NovaHome(
             return
         }
         playbackScope.launch {
-            val detail = try { videoRepository.detail(record.video) } catch (_: Exception) { null }
+            val detail = try {
+                videoRepository.detail(record.video).let { loaded ->
+                    // The synced line may be a 红果 season that is not loaded yet.
+                    loaded.copy(lines = loaded.lines.map { line ->
+                        if (line.name == record.lineName) videoRepository.fillLine(record.video, line) else line
+                    })
+                }
+            } catch (_: Exception) { null }
             val match = detail?.let { resolveSyncedEpisode(record, it) }
             if (match == null) {
                 android.widget.Toast.makeText(context, "无法确认原播放线路和剧集，请打开详情选择", android.widget.Toast.LENGTH_SHORT).show()
@@ -401,6 +411,7 @@ private fun NovaHome(
                 .then(if (remoteDetail != null || (playbackEpisode != null && !orbitPlaybackLocked)) Modifier.focusProperties { canFocus = false } else Modifier)
         ) {
             val movie = selected
+            val huangguoRevision by HuangguoCloud.revision.collectAsState()
             when {
                 section == "首页" -> VideoHomeScreen(
                     repository = videoRepository,
@@ -426,7 +437,8 @@ private fun NovaHome(
                         detailReturnFocusRequester = requester
                         remoteDetail = video
                     },
-                    onOpenSources = { section = "配置" }
+                    onOpenSources = { section = "配置" },
+                    shortDramaFirst = shortDramaSearch
                 )
                 section == "Orbit" && !orbitAccessGranted -> OrbitAccessGate(orbitSettings, sectionContentEntryFocus, sectionNavigationFocus) { orbitUnlockRevision++ }
                 section == "Orbit" -> OrbitPluginScreen(
@@ -477,7 +489,7 @@ private fun NovaHome(
                         menuSettings = menuPreferences.load()
                     }
                 )
-                section in setOf("电影", "剧集", "纪录片", "动漫", "短剧") -> VideoCatalogScreen(
+                section in setOf("电影", "剧集", "纪录片", "动漫", "短剧") -> key(if (section == "短剧") huangguoRevision else 0L) { VideoCatalogScreen(
                     repository = videoRepository,
                     section = section,
                     listActive = remoteDetail == null && playbackEpisode == null && !showExitConfirmation,
@@ -487,8 +499,9 @@ private fun NovaHome(
                         detailReturnFocusRequester = requester
                         remoteDetail = video
                     },
-                    onOpenConfig = { section = "配置" }
-                )
+                    onOpenConfig = { section = "配置" },
+                    onSearchShortDrama = { shortDramaSearch = true; section = "搜索" }
+                ) }
                 section in setOf("继续观看", "我的收藏") -> LocalVideoListScreen(
                     repository = videoRepository,
                     section = section,

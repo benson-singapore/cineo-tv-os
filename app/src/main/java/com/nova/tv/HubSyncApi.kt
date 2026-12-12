@@ -46,6 +46,7 @@ internal class DeviceCredentialStore(context: Context) {
             .putString(TOKEN_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
             .putString(TOKEN_CIPHER, Base64.encodeToString(encrypted, Base64.NO_WRAP))
             .putBoolean(REVOKED, false).putString(LAST_FAILURE, null).putLong(CURSOR, 0L).putLong(GENERATION, 0L).commit().also { check(it) { "无法保存设备绑定" } }
+        HuangguoCloud.clear(appContext)
     }
 
     fun readToken(): String? {
@@ -70,12 +71,14 @@ internal class DeviceCredentialStore(context: Context) {
             CineoDatabase(appContext).use { it.invalidateHubSettings(revoked = true) }
         }.isSuccess
         val revokedSaved = preferences.edit().putBoolean(REVOKED, true).putString(LAST_FAILURE, null).commit()
+        HuangguoCloud.clear(appContext)
         TmdbAccessGate.notifyChanged()
         check(invalidated || revokedSaved) { "无法保存撤销状态，请重新绑定" }
     }
     fun clearLocalBinding() = synchronized(TmdbAccessGate.lock) {
         preferences.edit().remove(DEVICE_ID).remove(TOKEN_IV).remove(TOKEN_CIPHER)
             .remove(CURSOR).remove(GENERATION).remove(BINDING_INSTANCE).remove(REVOKED).remove(LAST_FAILURE).remove(LAST_SYNC_AT).apply()
+        HuangguoCloud.clear(appContext)
         TmdbAccessGate.notifyChanged()
     }
 
@@ -200,6 +203,6 @@ internal fun JSONObject.toMap(): Map<String, Any?> = keys().asSequence().associa
     }
 }
 
-private fun safeFailureMessage(message: String): String = message
-    .replace(Regex("(?i)(pin|device_token|token|tmdb_key)\\s*[:=]\\s*[^\\s,;]+"), "$1=[已隐藏]")
+internal fun safeFailureMessage(message: String): String = message
+    .replace(Regex("(?i)(pin|device_token|token|tmdb_key|api_key)[\"']?\\s*[:=]\\s*[\"']?[^\\s,;\"'}]+"), "$1=[已隐藏]")
     .take(180)

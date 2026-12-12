@@ -301,6 +301,7 @@ class TmdbMetadataRepository internal constructor(
 
     /** Cache-only lookup, scoped to the current credential and settings epoch. */
     suspend fun cachedDetails(video: RemoteVideo): TmdbTvMetadata? = withContext(Dispatchers.IO) {
+        if (video.sourceId == HUANGGUO_SOURCE_ID) return@withContext null
         val lease = settings.tokenLease() ?: return@withContext null
         readCachedDetails(video, System.currentTimeMillis(), lease)
     }
@@ -368,6 +369,8 @@ class TmdbMetadataRepository internal constructor(
     }
 
     suspend fun loadDetails(video: RemoteVideo): TmdbTvMetadata? {
+        // Short dramas are not on TMDB; a title match would attach unrelated artwork.
+        if (video.sourceId == HUANGGUO_SOURCE_ID) return null
         return withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val lease = settings.tokenLease() ?: return@withContext null

@@ -1,0 +1,433 @@
+package com.nova.tv
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.IOException
+import java.net.HttpURLConnection
+import java.net.URI
+import java.net.URL
+import java.net.URLEncoder
+import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.update
+
+internal const val HUANGGUO_SOURCE_ID = "huangguo"
+internal const val HUANGGUO_NAME = "红果短剧"
+private const val HUANGGUO_SCHEME = "huangguo"
+
+internal data class HuangguoConfig(val baseUrl: String, val apiKey: String) {
+    override fun toString() = "HuangguoConfig($baseUrl)"
+}
+
+/** What a Hub settings response asks this device to do with its cloud configuration. */
+internal sealed class HuangguoCloudUpdate {
+    object Keep : HuangguoCloudUpdate()
+    object Remove : HuangguoCloudUpdate()
+    data class Replace(val config: HuangguoConfig) : HuangguoCloudUpdate()
+}
+
+/** A missing field is an older Hub; null means not configured; anything malformed throws. */
+internal fun huangguoCloudUpdate(settings: JSONObject): HuangguoCloudUpdate {
+    if (!settings.has("huangguo")) return HuangguoCloudUpdate.Keep
+    if (settings.isNull("huangguo")) return HuangguoCloudUpdate.Remove
+    val value = settings.optJSONObject("huangguo")
+    val baseUrl = (value?.opt("base_url") as? String)?.let(::normalizeHuangguoBaseUrl)
+    val apiKey = (value?.opt("api_key") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+    // The message must never echo the received values.
+    require(baseUrl != null && apiKey != null) { "Hub 下发的红果短剧配置无效" }
+    return HuangguoCloudUpdate.Replace(HuangguoConfig(baseUrl, apiKey))
+}
+
+private const val HUANGGUO_PREFERENCES = "cineo_huangguo"
+private const val CLOUD_BASE_URL = "cloud_base_url"
+private const val CLOUD_IV = "cloud_key_iv"
+private const val CLOUD_CIPHERTEXT = "cloud_key_ciphertext"
+private const val CLOUD_BINDING = "cloud_binding_instance"
+
+/** Lets screens reload when the Hub-delivered configuration changes, and drops it with the binding. */
+internal object HuangguoCloud {
+    private val changes = MutableStateFlow(0L)
+    val revision: StateFlow<Long> = changes
+    fun notifyChanged() { changes.update { it + 1 } }
+    /** Decrypted keys, kept in memory only and dropped when a configuration is cleared. */
+    val keyCache = ConcurrentHashMap<String, String>()
+
+    fun clear(context: Context) {
+        val preferences = context.applicationContext.getSharedPreferences(HUANGGUO_PREFERENCES, Context.MODE_PRIVATE)
+        if (!preferences.contains(CLOUD_BASE_URL)) return
+        preferences.edit().remove(CLOUD_BASE_URL).remove(CLOUD_IV).remove(CLOUD_CIPHERTEXT).remove(CLOUD_BINDING).commit()
+        keyCache.clear()
+        notifyChanged()
+    }
+}
+
+/** Maps a ranking group name to its tab label, or null when the product does not show it. */
+internal fun rankTabLabel(groupName: String): String? = when {
+    groupName.contains("漫") -> "排行榜·漫剧"
+    groupName.contains("真人") -> "排行榜·真人剧"
+    groupName.contains("AI", ignoreCase = true) -> "排行榜·AI剧"
+    else -> null
+}
+
+/** Builds the tabs from the panel response; each tab opens the group's first board without a third-level panel. */
+internal fun rankBoardsFrom(groups: JSONArray): List<VideoCategory> {
+    val tabs = mutableListOf<VideoCategory>()
+    val seen = mutableSetOf<String>()
+    for (index in 0 until groups.length()) {
+        val group = groups.optJSONObject(index) ?: continue
+        val label = rankTabLabel(group.optString("name")) ?: continue
+        if (!seen.add(label)) continue
+        val subs = group.optJSONArray("subs") ?: continue
+        val board = (0 until subs.length()).mapNotNull { subs.optJSONObject(it) }.firstOrNull { sub ->
+            sub.optString("id").isNotBlank() && (sub.optJSONArray("panel")?.length() ?: 0) == 0
+        } ?: continue
+        tabs += VideoCategory(rankCategoryId(group.optString("id"), board.optString("id")), label)
+    }
+    return tabs.filter { parseRankCategoryId(it.id) != null }
+}
+
+/** Ranking tabs share the genre list, so their ids carry the group and sub-board. */
+internal fun rankCategoryId(groupId: String, subId: String) = "rank:$groupId:$subId"
+
+internal fun parseRankCategoryId(id: String): Pair<String, String>? {
+    if (!id.startsWith("rank:")) return null
+    val parts = id.removePrefix("rank:").split(':', limit = 2)
+    if (parts.size != 2 || parts[0].isBlank() || parts[1].isBlank()) return null
+    return parts[0] to parts[1]
+}
+
+internal data class HuangguoPage(val videos: List<RemoteVideo>, val cursor: String?)
+
+/** Accepts the address with or without a trailing slash or `/api/v1`. */
+internal fun normalizeHuangguoBaseUrl(raw: String): String? {
+    val value = raw.trim().trimEnd('/').removeSuffix("/api/v1")
+    val uri = runCatching { URI(value) }.getOrNull() ?: return null
+    if (uri.scheme?.lowercase() !in setOf("http", "https") || uri.host.isNullOrBlank()) return null
+    if (uri.query != null || uri.fragment != null || uri.userInfo != null) return null
+    return value
+}
+
+/** Play addresses expire, so history and the player keep this stable reference instead. */
+internal fun huangguoEpisodeUrl(seriesId: String, videoId: String) = "$HUANGGUO_SCHEME://$seriesId/$videoId"
+
+internal fun huangguoEpisodeIds(url: String): Pair<String, String>? {
+    if (!url.startsWith("$HUANGGUO_SCHEME://")) return null
+    val parts = url.removePrefix("$HUANGGUO_SCHEME://").split('/')
+    return if (parts.size == 2 && parts.none { it.isBlank() }) parts[0] to parts[1] else null
+}
+
+internal fun huangguoVideo(item: JSONObject): RemoteVideo? {
+    // IDs exceed double precision: always read them as strings.
+    val id = item.optString("id").trim()
+    val title = item.optString("title").trim()
+    if (id.isEmpty() || title.isEmpty()) return null
+    val tags = item.optJSONArray("tags")
+    val count = item.optInt("episodeCount")
+    return RemoteVideo(
+        id = "$HUANGGUO_SOURCE_ID:$id", sourceId = HUANGGUO_SOURCE_ID, sourceName = HUANGGUO_NAME,
+        remoteId = id, title = title,
+        category = tags?.let { list -> (0 until list.length()).joinToString(" / ") { list.optString(it) } }.orEmpty()
+            .ifBlank { "短剧" },
+        year = "", description = item.optString("intro"), posterUrl = item.optString("cover"),
+        rating = "", episodeBadge = if (count > 0) "全${count}集" else ""
+    )
+}
+
+internal fun huangguoPage(payload: JSONObject): HuangguoPage {
+    val items = payload.optJSONArray("items") ?: throw IllegalStateException("红果短剧返回的数据格式不正确")
+    val cursor = if (payload.optBoolean("hasMore")) payload.optString("cursor").takeIf(String::isNotBlank) else null
+    return HuangguoPage((0 until items.length()).mapNotNull { items.optJSONObject(it)?.let(::huangguoVideo) }, cursor)
+}
+
+internal fun huangguoEpisodes(seriesId: String, items: JSONArray): List<PlaybackEpisode> =
+    (0 until items.length()).mapNotNull { items.optJSONObject(it) }.mapNotNull { item ->
+        val videoId = item.optString("videoId").trim()
+        val number = item.optInt("index")
+        if (videoId.isEmpty() || number <= 0 || item.optBoolean("locked")) return@mapNotNull null
+        PlaybackEpisode(
+            item.optString("title").ifBlank { "第 $number 集" },
+            huangguoEpisodeUrl(seriesId, videoId), number - 1
+        )
+    }.sortedBy { it.lineEpisodeIndex }
+
+/** One season of a series. Its episodes are addressed by its own [seriesId]. */
+internal data class HuangguoSeason(val seriesId: String, val label: String, val title: String, val upcoming: Boolean) {
+    val displayName: String get() = label.ifBlank { title }.ifBlank { seriesId }
+}
+
+/** Null, non-list or empty payloads give no seasons, which means no season switch. */
+internal fun huangguoSeasons(payload: String): List<HuangguoSeason> {
+    val items = runCatching { JSONArray(payload) }.getOrNull() ?: return emptyList()
+    return (0 until items.length()).mapNotNull { items.optJSONObject(it) }.mapNotNull { item ->
+        val seriesId = item.optString("seriesId").trim()
+        if (seriesId.isEmpty()) return@mapNotNull null
+        HuangguoSeason(seriesId, item.optString("label").trim(), item.optString("title").trim(), item.optBoolean("upcoming"))
+    }
+}
+
+internal fun retryOnBadGateway(request: () -> Pair<Int, String>): Pair<Int, String> =
+    request().let { if (it.first == 502) request() else it }
+
+/** Media addresses expire (404/410) and the first media request can answer 502. */
+internal fun isStaleMediaStatus(status: Int) = status == 404 || status == 410 || status == 502
+
+/** Opens once more with a freshly resolved address. The caller's position is unchanged. */
+internal fun <T> openWithFreshAddress(
+    resolve: () -> T, open: (T) -> Long, isStale: (Exception) -> Boolean, discard: () -> Unit
+): Long = try {
+    open(resolve())
+} catch (error: Exception) {
+    if (!isStale(error)) throw error
+    discard()
+    open(resolve())
+}
+
+/** Cursors belong to one server address and are dropped when it changes. */
+internal class HuangguoCursors {
+    private var base: String? = null
+    private val cursors = HashMap<String, String>()
+
+    @Synchronized fun get(baseUrl: String, genre: String?, page: Int): String? {
+        reset(baseUrl)
+        return cursors["$genre|$page"]
+    }
+
+    @Synchronized fun put(baseUrl: String, genre: String?, page: Int, cursor: String) {
+        reset(baseUrl)
+        cursors["$genre|$page"] = cursor
+    }
+
+    private fun reset(baseUrl: String) {
+        if (base != baseUrl) cursors.clear()
+        base = baseUrl
+    }
+}
+
+/**
+ * Keys are encrypted with an Android Keystore key. A manually entered key never leaves this device.
+ * The Hub-delivered configuration has its own slot and wins while its binding is active.
+ */
+internal class HuangguoClient(context: Context) {
+    private val appContext = context.applicationContext
+    private val preferences = appContext.getSharedPreferences(HUANGGUO_PREFERENCES, Context.MODE_PRIVATE)
+    private val credentials = DeviceCredentialStore(appContext)
+    private val playCache = ConcurrentHashMap<String, Triple<Long, HuangguoConfig, String>>()
+
+    fun config(): HuangguoConfig? = cloudConfig() ?: manualConfig()
+
+    fun cloudConfig(): HuangguoConfig? {
+        if (!preferences.contains(CLOUD_BASE_URL)) return null
+        if (!credentials.isBound || credentials.revoked ||
+            preferences.getString(CLOUD_BINDING, null) != credentials.bindingInstance) return null
+        return read(CLOUD_BASE_URL, CLOUD_IV, CLOUD_CIPHERTEXT)
+    }
+
+    fun manualConfig(): HuangguoConfig? = read("base_url", "key_iv", "key_ciphertext")
+
+    private fun read(urlName: String, ivName: String, cipherName: String): HuangguoConfig? = runCatching {
+        val baseUrl = preferences.getString(urlName, null) ?: return null
+        val ciphertext = preferences.getString(cipherName, null) ?: return null
+        val apiKey = HuangguoCloud.keyCache[ciphertext] ?: Cipher.getInstance(TRANSFORMATION).run {
+            init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, decode(ivName)))
+            doFinal(decode(cipherName)).toString(Charsets.UTF_8)
+        }.also { HuangguoCloud.keyCache[ciphertext] = it }
+        HuangguoConfig(baseUrl, apiKey)
+    }.getOrNull()
+
+    /** Verifies the address and key with a real request before replacing the manual configuration. */
+    fun verifyAndSave(baseUrl: String, apiKey: String) {
+        val config = HuangguoConfig(
+            normalizeHuangguoBaseUrl(baseUrl) ?: throw IllegalArgumentException("接口地址无效，请填写 http(s) 地址"),
+            apiKey.trim().takeIf { it.isNotEmpty() } ?: throw IllegalArgumentException("请填写密钥")
+        )
+        huangguoPage(JSONObject(get(config, "/api/v1/category")))
+        write(config, "base_url", "key_iv", "key_ciphertext")
+        HuangguoCloud.notifyChanged()
+    }
+
+    /** Applies a successful Hub settings response. No network check: the Hub already tested it. */
+    fun applyCloudSettings(binding: String, settings: JSONObject) {
+        val update = huangguoCloudUpdate(settings)
+        synchronized(TmdbAccessGate.lock) {
+            check(credentials.isBound && !credentials.revoked && credentials.bindingInstance == binding) { "绑定已变更" }
+            when (update) {
+                HuangguoCloudUpdate.Keep -> Unit
+                HuangguoCloudUpdate.Remove -> HuangguoCloud.clear(appContext)
+                is HuangguoCloudUpdate.Replace -> if (update.config != cloudConfig()) {
+                    write(update.config, CLOUD_BASE_URL, CLOUD_IV, CLOUD_CIPHERTEXT, binding)
+                    HuangguoCloud.notifyChanged()
+                }
+            }
+        }
+    }
+
+    private fun write(config: HuangguoConfig, urlName: String, ivName: String, cipherName: String, binding: String? = null) {
+        val cipher = Cipher.getInstance(TRANSFORMATION).apply { init(Cipher.ENCRYPT_MODE, key()) }
+        val encrypted = cipher.doFinal(config.apiKey.toByteArray(Charsets.UTF_8))
+        val edit = preferences.edit().putString(urlName, config.baseUrl)
+            .putString(ivName, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .putString(cipherName, Base64.encodeToString(encrypted, Base64.NO_WRAP))
+        if (binding != null) edit.putString(CLOUD_BINDING, binding)
+        check(edit.commit()) { "无法保存配置" }
+    }
+
+    /** Removes only the manual configuration. */
+    fun clear() {
+        preferences.edit().remove("base_url").remove("key_iv").remove("key_ciphertext").commit()
+        HuangguoCloud.keyCache.clear()
+        playCache.clear()
+        HuangguoCloud.notifyChanged()
+    }
+
+    fun categories(): List<VideoCategory> {
+        val config = required()
+        val groups = JSONArray(get(config, "/api/v1/category/selectors"))
+        val genres = (0 until groups.length()).mapNotNull { groups.optJSONObject(it) }
+            .firstOrNull { it.optString("key") == "genre" }
+            ?.optJSONArray("options")
+            ?.let { options ->
+                (0 until options.length()).mapNotNull { options.optJSONObject(it) }
+                    .map { VideoCategory(it.optString("id"), it.optString("name")) }
+                    .filter { it.id.isNotBlank() && it.name.isNotBlank() }
+            }.orEmpty()
+        // The ranking boards are optional: a failure here must not hide the genres.
+        val boards = runCatching { rankBoards(config) }.getOrDefault(emptyList())
+        return genres + boards
+    }
+
+    /** Shows only the three ranking tabs the product uses: 漫剧, 真人剧 and AI剧. */
+    private fun rankBoards(config: HuangguoConfig): List<VideoCategory> =
+        rankBoardsFrom(JSONArray(get(config, "/api/v1/rank/panel")))
+
+    fun rank(groupId: String, subId: String, cursor: String?): HuangguoPage = huangguoPage(JSONObject(get(required(),
+        "/api/v1/rank" + query("rank" to groupId, "rank_sub" to subId, "cursor" to cursor))))
+
+    fun browse(genre: String?, cursor: String?): HuangguoPage = huangguoPage(JSONObject(get(required(), "/api/v1/category" +
+        query("genre" to genre, "cursor" to cursor))))
+
+    fun search(text: String, cursor: String? = null): HuangguoPage = huangguoPage(JSONObject(get(required(),
+        "/api/v1/series/search" + query("q" to text.trim(), "cursor" to cursor))))
+
+    fun detail(video: RemoteVideo): RemoteVideoDetail {
+        val config = required()
+        val path = "/api/v1/series/${encode(video.remoteId)}"
+        val full = huangguoVideo(JSONObject(get(config, path))) ?: video
+        // Upcoming seasons have no episodes yet. Without seasons the series id itself is used.
+        val seasons = huangguoSeasons(runCatching { get(config, "$path/seasons") }.getOrDefault("null"))
+            .filterNot { it.upcoming }
+        if (seasons.size <= 1) {
+            // One season keeps the plain line name, which synced history already uses.
+            val seriesId = seasons.firstOrNull()?.seriesId ?: video.remoteId
+            val episodes = episodesOf(config, seriesId)
+            check(episodes.isNotEmpty()) { "这部短剧暂时没有可播放的剧集" }
+            return RemoteVideoDetail(full, listOf(PlaybackLine(HUANGGUO_NAME, episodes, seriesId)))
+        }
+        // Only the first season with episodes is fetched now. The other seasons load when
+        // they are chosen, so the detail page is not held up by every season's episode list.
+        var firstEpisodes: List<PlaybackEpisode> = emptyList()
+        val firstIndex = seasons.indexOfFirst { season ->
+            firstEpisodes = episodesOf(config, season.seriesId)
+            firstEpisodes.isNotEmpty()
+        }
+        check(firstIndex >= 0) { "这部短剧暂时没有可播放的剧集" }
+        val lines = seasons.mapIndexed { index, season ->
+            PlaybackLine(season.displayName, if (index == firstIndex) firstEpisodes else emptyList(), season.seriesId)
+        }
+        return RemoteVideoDetail(full, lines)
+    }
+
+    /** Episodes of one season, loaded when that season is chosen. */
+    fun seasonEpisodes(seriesId: String): List<PlaybackEpisode> = episodesOf(required(), seriesId)
+
+    private fun episodesOf(config: HuangguoConfig, seriesId: String): List<PlaybackEpisode> =
+        huangguoEpisodes(seriesId, JSONArray(get(config, "/api/v1/series/${encode(seriesId)}/episodes")))
+
+    /** Called on the player's loading thread. Returns the media URL and the headers it needs. */
+    fun resolvePlayback(url: String): Pair<String, Map<String, String>> {
+        val (seriesId, videoId) = huangguoEpisodeIds(url) ?: throw IOException("无法识别剧集地址")
+        val config = config() ?: throw IOException("请先在配置中设置红果短剧")
+        val now = System.currentTimeMillis()
+        val media = playCache[url]
+            ?.takeIf { now - it.first < PLAY_CACHE_MS && it.second == config }?.third ?: try {
+            val info = JSONObject(get(config, "/api/v1/episodes/${encode(videoId)}/play" + query("seriesId" to seriesId)))
+            val qualities = info.getJSONArray("qualities")
+            val all = (0 until qualities.length()).map { qualities.getJSONObject(it) }
+            val chosen = all.firstOrNull { it.optString("name") == info.optString("default") } ?: all.first()
+            URL(URL(config.baseUrl + "/"), chosen.getString("url")).toString()
+                .also { playCache[url] = Triple(now, config, it) }
+        } catch (error: Exception) {
+            throw IOException(error.message ?: "无法获取播放地址", error)
+        }
+        // Only the service's own media proxy needs the key; never send it elsewhere.
+        val needsKey = media.startsWith("${config.baseUrl}/api/v1/media/")
+        return media to if (needsKey) mapOf("X-API-Key" to config.apiKey) else emptyMap()
+    }
+
+    /** Forgets a play address the media server no longer accepts. */
+    fun invalidatePlayback(url: String) { playCache.remove(url) }
+
+    private fun required() = config() ?: throw IllegalStateException("请先在配置中设置红果短剧")
+
+    private fun get(config: HuangguoConfig, path: String): String {
+        val (status, body) = retryOnBadGateway { request(config, path) }
+        if (status !in 200..299) throw IllegalStateException(when (status) {
+            401 -> "红果短剧密钥无效或已过期"
+            403 -> "这一集暂未授权播放"
+            404 -> "红果短剧中找不到该内容"
+            else -> "红果短剧服务异常（HTTP $status）"
+        })
+        return body
+    }
+
+    private fun request(config: HuangguoConfig, path: String): Pair<Int, String> {
+        val connection = URL(config.baseUrl + path).openConnection() as HttpURLConnection
+        connection.connectTimeout = 10_000
+        connection.readTimeout = 20_000
+        // Redirects could carry the key to another host.
+        connection.instanceFollowRedirects = false
+        connection.setRequestProperty("Accept", "application/json")
+        connection.setRequestProperty("User-Agent", "CineoTV/1.0 Android")
+        connection.setRequestProperty("X-API-Key", config.apiKey)
+        return try {
+            val status = connection.responseCode
+            status to if (status in 200..299) connection.inputStream.bufferedReader().use { it.readText() } else ""
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun query(vararg pairs: Pair<String, String?>): String {
+        val text = pairs.filter { !it.second.isNullOrBlank() }.joinToString("&") { "${it.first}=${encode(it.second!!)}" }
+        return if (text.isEmpty()) "" else "?$text"
+    }
+
+    private fun encode(value: String) = URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+
+    private fun decode(name: String) = Base64.decode(preferences.getString(name, null), Base64.NO_WRAP)
+
+    private fun key(): SecretKey {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey(KEY_ALIAS, null) as? SecretKey)?.let { return it }
+        return KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder(KEY_ALIAS, KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .build())
+        }.generateKey()
+    }
+
+    private companion object {
+        const val KEY_ALIAS = "cineo_huangguo_api_key"
+        const val TRANSFORMATION = "AES/GCM/NoPadding"
+        const val PLAY_CACHE_MS = 10 * 60_000L
+    }
+}

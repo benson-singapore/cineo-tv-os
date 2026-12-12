@@ -66,7 +66,8 @@ internal fun watchProgressSyncKey(videoKey: String, lineName: String, episode: P
     if (index < 0 || lineName.isBlank() || videoKey.isBlank()) return null
     return "$videoKey:${syncEncode(lineName)}:$index"
 }
-data class PlaybackLine(val name: String, val episodes: List<PlaybackEpisode>)
+/** [seriesId] is set for 红果 seasons whose episodes may still be loaded on demand. */
+data class PlaybackLine(val name: String, val episodes: List<PlaybackEpisode>, val seriesId: String? = null)
 
 internal fun disableAmbiguousLineIndices(lines: List<PlaybackLine>): List<PlaybackLine> {
     val duplicates = lines.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
@@ -166,6 +167,9 @@ class MacCmsRepository(context: Context) {
     internal val database = CineoDatabase(context.applicationContext)
     private val legacyPreferences = context.getSharedPreferences("cineo_tv_sources", Context.MODE_PRIVATE)
 
+    internal val huangguo = HuangguoClient(context)
+    private val huangguoCursors = HuangguoCursors()
+
     init {
         migrateLegacyVideoData()
         removeDuplicateWatchHistory()
@@ -183,6 +187,14 @@ class MacCmsRepository(context: Context) {
         )
         return cursor.use { rows -> buildList { while (rows.moveToNext()) add(sourceFromCursor(rows)) } }
     }
+
+    /** Present once configured. Deliberately not stored in the site list: other
+     * clients would otherwise receive it through sync as a MacCMS site. */
+    fun shortDramaSource(): VideoSource? = huangguo.config()?.let {
+        VideoSource(HUANGGUO_SOURCE_ID, HUANGGUO_NAME, it.baseUrl)
+    }
+
+    private fun knownSources(): List<VideoSource> = sources() + listOfNotNull(shortDramaSource())
 
     fun defaultSource(): VideoSource? {
         val enabled = sources().filter { it.enabled }
@@ -223,13 +235,13 @@ class MacCmsRepository(context: Context) {
     }
 
     internal fun favoriteSyncKey(video: RemoteVideo): String? {
-        val source = sources().firstOrNull { it.id == video.sourceId } ?: return null
+        val source = knownSources().firstOrNull { it.id == video.sourceId } ?: return null
         return "${hubSourceKey(source.api)}:${syncEncode(video.remoteId)}"
     }
 
     fun setFavorite(video: RemoteVideo, favorite: Boolean) {
         val db = database.writableDatabase
-        val source = sources().firstOrNull { it.id == video.sourceId }
+        val source = knownSources().firstOrNull { it.id == video.sourceId }
         val key = "${source?.let { hubSourceKey(it.api) } ?: video.sourceId}:${syncEncode(video.remoteId)}"
         val now = System.currentTimeMillis()
         if (!favorite) {
@@ -273,7 +285,7 @@ class MacCmsRepository(context: Context) {
 
     internal fun removeWatchRecord(record: WatchRecord, binding: String?): Pair<WatchDeletion, String?> {
         val video = record.video
-        val source = sources().firstOrNull { it.id == video.sourceId }
+        val source = knownSources().firstOrNull { it.id == video.sourceId }
             ?: return WatchDeletion.UNVERIFIED to null
         if (video.id.startsWith("orbit:") || video.remoteId.isBlank() || video.remoteId.startsWith("orbit:")) {
             return WatchDeletion.UNVERIFIED to null
@@ -334,7 +346,7 @@ class MacCmsRepository(context: Context) {
 
     internal fun playbackProgressSyncKey(video: RemoteVideo, lineName: String, episode: PlaybackEpisode): String? {
         if (video.id.startsWith("orbit:") || video.remoteId.isBlank()) return null
-        val source = sources().firstOrNull { it.id == video.sourceId } ?: return null
+        val source = knownSources().firstOrNull { it.id == video.sourceId } ?: return null
         return runCatching {
             watchProgressSyncKey("${hubSourceKey(source.api)}:${syncEncode(video.remoteId)}", lineName, episode)
         }.getOrNull()
@@ -383,7 +395,7 @@ class MacCmsRepository(context: Context) {
     }
 
     private fun enqueueWatchSync(record: WatchRecord): Boolean {
-        val source = sources().firstOrNull { it.id == record.video.sourceId } ?: return false
+        val source = knownSources().firstOrNull { it.id == record.video.sourceId } ?: return false
         val sourceKey = hubSourceKey(source.api)
         val videoKey = "$sourceKey:${syncEncode(record.video.remoteId)}"
         if (database.readSyncState("watch_snapshot_hold:$videoKey").isNotBlank()) return false
@@ -423,7 +435,7 @@ class MacCmsRepository(context: Context) {
         database.readableDatabase.query(FAVORITES_TABLE, arrayOf("video_json", "added_at"), null, null, null, null, null).use { cursor ->
             while (cursor.moveToNext()) {
                 runCatching { videoFromJson(JSONObject(cursor.getString(0))) }.getOrNull()?.let { video ->
-                    val source = sources().firstOrNull { it.id == video.sourceId } ?: return@let
+                    val source = knownSources().firstOrNull { it.id == video.sourceId } ?: return@let
                     val updatedAt = cursor.getLong(1)
                     val key = "${hubSourceKey(source.api)}:${syncEncode(video.remoteId)}"
                     val payload = JSONObject().put("video", videoToJson(video)).put("source_api", source.api).put("added_at", updatedAt)
@@ -520,10 +532,10 @@ class MacCmsRepository(context: Context) {
     }
 
     private fun localVideo(key: String, payload: JSONObject): Pair<RemoteVideo, VideoSource>? =
-        decodeHubVideo(key, payload, sources())
+        decodeHubVideo(key, payload, knownSources())
 
     private fun favoriteForSyncKey(key: String): RemoteVideo? = favorites().firstOrNull { video ->
-        val source = sources().firstOrNull { it.id == video.sourceId } ?: return@firstOrNull false
+        val source = knownSources().firstOrNull { it.id == video.sourceId } ?: return@firstOrNull false
         "${hubSourceKey(source.api)}:${syncEncode(video.remoteId)}" == key
     }
 
@@ -532,7 +544,7 @@ class MacCmsRepository(context: Context) {
     ).use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else 0L }
 
     private fun enqueueFavoriteSync(video: RemoteVideo, updatedAt: Long) {
-        val source = sources().firstOrNull { it.id == video.sourceId } ?: return
+        val source = knownSources().firstOrNull { it.id == video.sourceId } ?: return
         val key = "${hubSourceKey(source.api)}:${syncEncode(video.remoteId)}"
         val payload = JSONObject().put("video", videoToJson(video)).put("source_api", source.api).put("added_at", updatedAt)
         database.enqueueSyncEnvelope("favorite", key, updatedAt, false, payload.toString())
@@ -778,13 +790,25 @@ class MacCmsRepository(context: Context) {
         )
     }
 
+    suspend fun searchShortDrama(query: String, cursor: String? = null): Pair<List<RemoteVideo>, String?> =
+        withContext(Dispatchers.IO) { huangguo.search(query, cursor).let { it.videos to it.cursor } }
+
     suspend fun searchSource(source: VideoSource, query: String): List<RemoteVideo> = withContext(Dispatchers.IO) {
+        if (source.id == HUANGGUO_SOURCE_ID) return@withContext huangguo.search(query).videos
         val payload = request(source, mapOf("ac" to "videolist", "wd" to query.trim(), "pg" to "1"))
         listFrom(payload).mapNotNull { itemFrom(it, source) }
     }
 
+    /** Fills a 红果 season line whose episodes were not loaded yet. Other lines are returned unchanged. */
+    suspend fun fillLine(video: RemoteVideo, line: PlaybackLine): PlaybackLine = withContext(Dispatchers.IO) {
+        val seriesId = line.seriesId
+        if (line.episodes.isNotEmpty() || seriesId == null || video.sourceId != HUANGGUO_SOURCE_ID) line
+        else line.copy(episodes = huangguo.seasonEpisodes(seriesId))
+    }
+
     suspend fun detail(video: RemoteVideo): RemoteVideoDetail = withContext(Dispatchers.IO) {
-        val source = sources().firstOrNull { it.id == video.sourceId }
+        if (video.sourceId == HUANGGUO_SOURCE_ID) return@withContext huangguo.detail(video)
+        val source = knownSources().firstOrNull { it.id == video.sourceId }
             ?: throw IllegalStateException("视频源已被删除")
         val payload = request(source, mapOf("ac" to "detail", "ids" to video.remoteId))
         val fullVideo = listFrom(payload).firstOrNull()?.let { itemFrom(it, source) } ?: video
@@ -793,6 +817,7 @@ class MacCmsRepository(context: Context) {
     }
 
     suspend fun categories(sourceId: String): List<VideoCategory> = withContext(Dispatchers.IO) {
+        if (sourceId == HUANGGUO_SOURCE_ID) return@withContext huangguo.categories()
         val source = sources().firstOrNull { it.id == sourceId }
             ?: throw IllegalStateException("视频源已被删除")
         val categories = categoryList(request(source, mapOf("ac" to "list")))
@@ -806,6 +831,7 @@ class MacCmsRepository(context: Context) {
         categoryId: String? = null,
         page: Int = 1
     ): VideoCatalogPage = withContext(Dispatchers.IO) {
+        if (sourceId == HUANGGUO_SOURCE_ID) return@withContext browseShortDrama(categoryId, page.coerceAtLeast(1))
         val source = sources().firstOrNull { it.id == sourceId && it.enabled }
             ?: throw IllegalStateException("默认视频源未启用")
         val requestedPage = page.coerceAtLeast(1)
@@ -824,6 +850,17 @@ class MacCmsRepository(context: Context) {
             page = currentPage,
             hasMore = if (pageCount > 0) currentPage < pageCount else videos.size >= 20
         )
+    }
+
+    /** The service pages by opaque cursor, so remember the one that leads to each page. */
+    private fun browseShortDrama(genre: String?, page: Int): VideoCatalogPage {
+        val base = huangguo.config()?.baseUrl.orEmpty()
+        val cursor = if (page == 1) null else huangguoCursors.get(base, genre, page)
+            ?: throw IllegalStateException("分页已失效，请重新加载")
+        val rank = parseRankCategoryId(genre.orEmpty())
+        val result = if (rank != null) huangguo.rank(rank.first, rank.second, cursor) else huangguo.browse(genre, cursor)
+        result.cursor?.let { huangguoCursors.put(base, genre, page + 1, it) }
+        return VideoCatalogPage(result.videos, page, result.cursor != null)
     }
 
     suspend fun testSource(source: VideoSource): Result<Long> = withContext(Dispatchers.IO) {

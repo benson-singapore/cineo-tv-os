@@ -73,7 +73,11 @@ import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.DataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import androidx.tv.material3.Text
 import androidx.lifecycle.Lifecycle
@@ -125,9 +129,17 @@ fun VideoSearchScreen(
     entryFocusRequester: FocusRequester,
     menuFocusRequester: FocusRequester,
     onSelect: (RemoteVideo, FocusRequester) -> Unit,
-    onOpenSources: () -> Unit
+    onOpenSources: () -> Unit,
+    shortDramaFirst: Boolean = false
 ) {
-    val source = remember(repository) { repository.defaultSource() }
+    val defaultSource = remember(repository) { repository.defaultSource() }
+    val huangguoRevision by HuangguoCloud.revision.collectAsState()
+    val shortDrama = remember(repository, huangguoRevision) { repository.shortDramaSource() }
+    var searchShortDrama by remember { mutableStateOf(shortDramaFirst || defaultSource == null) }
+    val source = if (searchShortDrama && shortDrama != null) shortDrama else defaultSource
+    var nextCursor by remember { mutableStateOf<String?>(null) }
+    var searchedValue by remember { mutableStateOf("") }
+    var loadingMore by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var inputFocused by remember { mutableStateOf(false) }
     PhoneSearchInputSession(inputFocused, query) { query = it }
@@ -141,19 +153,43 @@ fun VideoSearchScreen(
         val value = query.trim()
         if (value.isEmpty()) { error = "输入片名或关键词开始搜索"; return }
         if (source == null) { error = "请先添加并启用一个视频源"; return }
+        if (loading || loadingMore) return
+        nextCursor = null
+        searchedValue = value
         loading = true
         error = null
         result = null
         keyboard?.hide()
         scope.launch {
             try {
-                result = SearchResult(repository.searchSource(source, value), emptyList())
+                result = if (source.id == HUANGGUO_SOURCE_ID) {
+                    val (videos, cursor) = repository.searchShortDrama(value)
+                    nextCursor = cursor
+                    SearchResult(videos, emptyList())
+                } else SearchResult(repository.searchSource(source, value), emptyList())
                 if (result?.videos.isNullOrEmpty() && result?.errors.isNullOrEmpty()) error = "没有找到相关影片"
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 error = failure.message ?: "搜索失败，请检查网络和视频源"
             } finally { loading = false }
+        }
+    }
+
+    fun loadMore() {
+        val cursor = nextCursor ?: return
+        if (loadingMore) return
+        loadingMore = true
+        scope.launch {
+            try {
+                val (videos, next) = repository.searchShortDrama(searchedValue, cursor)
+                result = SearchResult((result?.videos.orEmpty() + videos).distinctBy { it.id }, emptyList())
+                nextCursor = next
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                result = result?.copy(errors = listOf(failure.message ?: "加载下一页失败"))
+            } finally { loadingMore = false }
         }
     }
 
@@ -178,7 +214,19 @@ fun VideoSearchScreen(
         }
         Spacer(Modifier.height(16.dp))
         val sourceLabel = if (source == null) "尚未启用视频源" else "搜索范围：${source.name}（当前站点）"
-        Text(sourceLabel, color = AccentGold, fontSize = 12.sp)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (shortDrama != null && defaultSource != null) {
+                fun switchScope(toShortDrama: Boolean) {
+                    if (loading || loadingMore || searchShortDrama == toShortDrama) return
+                    searchShortDrama = toShortDrama; result = null; error = null; nextCursor = null
+                }
+                TvActionButton("当前站点", selected = !searchShortDrama,
+                    modifier = Modifier.focusProperties { left = menuFocusRequester }) { switchScope(false) }
+                TvActionButton(HUANGGUO_NAME, selected = searchShortDrama) { switchScope(true) }
+            }
+            Text(sourceLabel, color = AccentGold, fontSize = 12.sp)
+            if (nextCursor != null) TvActionButton(if (loadingMore) "加载中…" else "加载更多") { loadMore() }
+        }
         Spacer(Modifier.height(16.dp))
         when {
             loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -243,11 +291,13 @@ fun VideoCatalogScreen(
     entryFocusRequester: FocusRequester,
     menuFocusRequester: FocusRequester,
     onSelect: (RemoteVideo, FocusRequester) -> Unit,
-    onOpenConfig: () -> Unit
+    onOpenConfig: () -> Unit,
+    onSearchShortDrama: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val displayDatabase = remember(context) { CineoDatabase(context.applicationContext) }
-    val source = remember { repository.defaultSource() }
+    val shortDrama = remember(section) { if (section == "短剧") repository.shortDramaSource() else null }
+    val source = remember(section) { shortDrama ?: repository.defaultSource() }
     var categories by remember(section, source?.id) { mutableStateOf(emptyList<VideoCategory>()) }
     var categoriesLoaded by remember(section, source?.id) { mutableStateOf(false) }
     var selectedCategoryId by remember(section) { mutableStateOf<String?>(null) }
@@ -315,9 +365,10 @@ fun VideoCatalogScreen(
                 } catch (_: Exception) {
                     emptyList()
                 }
-                categories = catalogCategories(section, available)
+                // The short-drama service's genres are all short dramas: keep them as they are.
+                categories = if (shortDrama != null) available else catalogCategories(section, available)
                 categoriesLoaded = true
-                val preferred = preferredCatalogCategory(section, categories)
+                val preferred = if (shortDrama != null) null else preferredCatalogCategory(section, categories)
                 if (selectedCategoryId == null && preferred != null) {
                     selectedCategoryId = preferred.id
                     return@LaunchedEffect
@@ -382,6 +433,7 @@ fun VideoCatalogScreen(
                 Text(
                     when {
                         source == null -> "还没有启用的视频源"
+                        shortDrama != null -> "当前来源：${source.name}"
                         source.isDefault -> "当前默认站点：${source.name}"
                         else -> "当前站点：${source.name}"
                     },
@@ -391,7 +443,10 @@ fun VideoCatalogScreen(
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                 )
             }
-            TvActionButton("预览配置", onClick = { showPreviewConfig = true })
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (shortDrama != null) TvActionButton("搜索短剧", onClick = onSearchShortDrama)
+                TvActionButton("预览配置", onClick = { showPreviewConfig = true })
+            }
         }
         if (section != "首页" && categories.isNotEmpty()) {
             Spacer(Modifier.height(17.dp))
@@ -607,6 +662,7 @@ fun VideoHomeScreen(
     onOpenSection: (String) -> Unit,
     onOpenConfig: () -> Unit
 ) {
+    val huangguoRevision by HuangguoCloud.revision.collectAsState()
     val source = remember { repository.defaultSource() }
     var rows by remember(source?.id) { mutableStateOf<Map<String, List<RemoteVideo>>>(emptyMap()) }
     var loading by remember(source?.id) { mutableStateOf(source != null) }
@@ -621,13 +677,14 @@ fun VideoHomeScreen(
         favorites = repository.favorites()
     }
 
-    LaunchedEffect(source?.id, refreshKey) {
+    LaunchedEffect(source?.id, refreshKey, huangguoRevision) {
         val activeSource = source ?: return@LaunchedEffect
         loading = true
         error = null
         try {
             val categories = repository.categories(activeSource.id)
-            val selected = sections.mapNotNull { section ->
+            val shortDrama = repository.shortDramaSource()
+            val selected = sections.filterNot { shortDrama != null && it == "短剧" }.mapNotNull { section ->
                 preferredCatalogCategory(section, catalogCategories(section, categories))?.let { section to it.id }
             }
             val loaded = coroutineScope {
@@ -636,7 +693,10 @@ fun VideoHomeScreen(
                         .getOrElse { emptyList() }
                 } }.awaitAll()
             }
-            rows = loaded.toMap()
+            val shortDramaRow = shortDrama?.let {
+                "短剧" to runCatching { repository.browse(it.id, null, 1).videos }.getOrElse { emptyList() }
+            }
+            rows = (loaded + listOfNotNull(shortDramaRow)).toMap()
             if (rows.values.all { it.isEmpty() }) error = "默认视频源暂时没有返回内容"
         } catch (failure: Exception) {
             error = failure.message ?: "无法读取首页内容"
@@ -1398,6 +1458,14 @@ internal fun SettingsScreen(
             }
             Spacer(Modifier.height(8.dp))
             SettingsMenuItem(
+                HUANGGUO_NAME,
+                selected = selectedSetting == HUANGGUO_NAME,
+                modifier = Modifier
+                    .then(if (selectedSetting == HUANGGUO_NAME) Modifier.focusRequester(entryFocusRequester).focusRequester(selectedSettingFocusRequester) else Modifier)
+                    .focusProperties { right = detailEntryFocusRequester }
+            ) { selectedSetting = HUANGGUO_NAME }
+            Spacer(Modifier.height(8.dp))
+            SettingsMenuItem(
                 "Orbit 插件",
                 selected = selectedSetting == "Orbit 插件",
                 modifier = Modifier
@@ -1431,7 +1499,9 @@ internal fun SettingsScreen(
             Modifier.weight(1f).fillMaxHeight()
                 .focusProperties { left = selectedSettingFocusRequester }
         ) {
-            if (selectedSetting == "Orbit 插件") {
+            if (selectedSetting == HUANGGUO_NAME) {
+                HuangguoSettingsPage(repository, detailEntryFocusRequester, selectedSettingFocusRequester)
+            } else if (selectedSetting == "Orbit 插件") {
                 OrbitSettingsPage(orbitRepository, detailEntryFocusRequester, selectedSettingFocusRequester, onOrbitDisabled)
             } else if (selectedSetting == "菜单配置") {
                 MenuConfigurationPage(
@@ -1556,6 +1626,92 @@ internal fun SettingsScreen(
             importDialog = false
         }
     )
+}
+
+@Composable
+private fun HuangguoSettingsPage(
+    repository: MacCmsRepository,
+    entryFocusRequester: FocusRequester,
+    menuFocusRequester: FocusRequester
+) {
+    val revision by HuangguoCloud.revision.collectAsState()
+    val cloud = remember(revision) { repository.huangguo.cloudConfig() }
+    var saved by remember { mutableStateOf(repository.huangguo.manualConfig()) }
+    var address by remember { mutableStateOf(saved?.baseUrl.orEmpty()) }
+    var key by remember { mutableStateOf("") }
+    var addressFocused by remember { mutableStateOf(false) }
+    var keyFocused by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    PhoneSearchInputSession(addressFocused, address) { address = it }
+    PhoneSearchInputSession(keyFocused, key) { key = it }
+
+    fun save() {
+        if (busy) return
+        busy = true
+        message = "正在测试连接…"
+        // A blank key keeps the saved one, but only for the same address.
+        val effectiveKey = key.ifBlank {
+            saved?.takeIf { it.baseUrl == normalizeHuangguoBaseUrl(address) }?.apiKey.orEmpty()
+        }
+        scope.launch {
+            message = try {
+                withContext(Dispatchers.IO) { repository.huangguo.verifyAndSave(address, effectiveKey) }
+                saved = repository.huangguo.manualConfig()
+                address = saved?.baseUrl.orEmpty()
+                key = ""
+                if (repository.huangguo.cloudConfig() != null) "已保存本机配置；Hub 配置移除后才会生效"
+                else "连接成功，左侧“短剧”已改用红果短剧"
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                "保存失败：${failure.message ?: "无法连接"}"
+            } finally { busy = false }
+        }
+    }
+
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(HUANGGUO_NAME, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+        if (cloud != null) {
+            // Managed by Hub: read-only summary like TMDB, no local inputs.
+            Column(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF151D28)).padding(22.dp)
+            ) {
+                Text("红果短剧由云端管理", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text("已启用（来自 Hub）：“短剧”使用红果短剧。请在 Cineo Hub 管理页修改地址和密钥。", color = AccentGold, fontSize = 13.sp)
+                Spacer(Modifier.height(10.dp))
+                Text("Hub 地址：${cloud.baseUrl}", color = ScreenMuted, fontSize = 12.sp)
+                Text("密钥已由 Hub 下发，本机以 Keystore 加密保存，不回显。", color = ScreenMuted, fontSize = 12.sp)
+            }
+            message?.let { Text(it, color = AccentGold, fontSize = 12.sp) }
+        } else {
+            Text(when {
+                saved != null -> "已启用：“短剧”使用红果短剧"
+                else -> "未配置：“短剧”使用默认视频源"
+            }, color = ScreenMuted, fontSize = 13.sp)
+            InputBox("接口地址", address, { address = it },
+                Modifier.fillMaxWidth().onFocusChanged { addressFocused = it.hasFocus }.focusProperties { left = menuFocusRequester },
+                inputFocusRequester = entryFocusRequester, keyboardType = KeyboardType.Uri)
+            InputBox(if (saved == null) "密钥" else "密钥（已保存，留空则不修改）", key, { key = it },
+                Modifier.fillMaxWidth().onFocusChanged { keyFocused = it.hasFocus }.focusProperties { left = menuFocusRequester },
+                obscureText = true)
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvActionButton("测试并保存", primary = true, onClick = { save() })
+                if (saved != null) TvActionButton("停用并清除", onClick = {
+                    if (!busy) {
+                        repository.huangguo.clear()
+                        saved = null; address = ""; key = ""
+                        message = "已停用，“短剧”恢复使用默认视频源"
+                    }
+                })
+            }
+            message?.let { Text(it, color = AccentGold, fontSize = 12.sp) }
+            Text("本机填写的密钥只加密保存在本电视。已绑定云端同步时，可用手机辅助输入（内容会经过你的同步服务器）。", color = ScreenMuted, fontSize = 11.sp)
+        }
+    }
 }
 
 @Composable
@@ -2335,6 +2491,26 @@ internal fun RemoteVideoDetailScreen(
     val video = detail?.video ?: initial
     val lines = detail?.lines.orEmpty()
     val selectedLine = lines.getOrNull(lineIndex.coerceIn(0, (lines.size - 1).coerceAtLeast(0)))
+    var seasonLoading by remember(initial.id) { mutableStateOf(false) }
+    // A 红果 season chosen before its episodes arrive loads them in the background; the page stays usable.
+    LaunchedEffect(initial.id, selectedLine?.name, selectedLine?.seriesId) {
+        val line = selectedLine ?: return@LaunchedEffect
+        if (line.episodes.isNotEmpty() || line.seriesId == null) return@LaunchedEffect
+        val current = detail ?: return@LaunchedEffect
+        seasonLoading = true
+        try {
+            val filled = repository.fillLine(current.video, line)
+            detail = detail?.let { loaded ->
+                loaded.copy(lines = loaded.lines.map { if (it.name == line.name && it.seriesId == line.seriesId) filled else it })
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            error = failure.message ?: "这一季的剧集加载失败"
+        } finally {
+            seasonLoading = false
+        }
+    }
     val displayTitle = tmdbDetails?.title?.takeIf(String::isNotBlank) ?: video.title
     val requestedSeason = Regex("(?i)(?:第\\s*(\\d+)\\s*季|S(\\d{1,2})(?:\\b|$))")
         .find(video.title)?.groupValues?.drop(1)?.firstNotNullOfOrNull { it.toIntOrNull() }
@@ -2506,7 +2682,8 @@ internal fun RemoteVideoDetailScreen(
                     }
                     Spacer(Modifier.height(12.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                        itemsIndexed(lines.take(1)) { index, line ->
+                        // 红果短剧 lists one line per season, so the line switch doubles as the season switch.
+                        itemsIndexed(lines.take(if (video.sourceId == HUANGGUO_SOURCE_ID) lines.size else 1)) { index, line ->
                             TvActionButton(
                                 line.name,
                                 selected = lineIndex == index,
@@ -2524,7 +2701,7 @@ internal fun RemoteVideoDetailScreen(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("剧集", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.width(14.dp))
-                        Text("${selectedLine?.episodes?.size ?: 0} 集", color = ScreenMuted, fontSize = 13.sp)
+                        Text(if (seasonLoading) "加载中…" else "${selectedLine?.episodes?.size ?: 0} 集", color = ScreenMuted, fontSize = 13.sp)
                         Spacer(Modifier.weight(1f))
                         if ((selectedLine?.episodes?.size ?: 0) > 0) {
                             TvActionButton(
@@ -2833,7 +3010,16 @@ private fun PlayerSurface(
 ) {
     val context = LocalContext.current
     val playbackId = orbitPlaybackIdentity(orbitSelection, url)
-    val player = remember { ExoPlayer.Builder(context).build().apply {
+    val player = remember {
+        // 红果短剧 media can take over 10s to send its first byte, past the 8s HTTP default.
+        val http = DefaultHttpDataSource.Factory().apply {
+            if (url.startsWith("huangguo:")) setConnectTimeoutMs(15_000).setReadTimeoutMs(30_000)
+        }
+        ExoPlayer.Builder(context)
+        .setMediaSourceFactory(DefaultMediaSourceFactory(DataSource.Factory {
+            HuangguoDataSource(DefaultDataSource.Factory(context, http).createDataSource(), repository.huangguo)
+        }))
+        .build().apply {
         preloadConfiguration = ExoPlayer.PreloadConfiguration(5_000_000L)
     } }
     var queuedNext by remember(player) { mutableStateOf<PreparedPlaybackNext?>(null) }
