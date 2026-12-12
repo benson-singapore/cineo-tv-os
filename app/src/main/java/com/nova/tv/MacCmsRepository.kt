@@ -577,13 +577,17 @@ class MacCmsRepository(context: Context) {
             if (!isSnapshot && isCurrentOutbox(queued)) enqueueFavoriteSync(existingFavorite!!, local.updatedAt)
             return
         }
+        // Same Hub sync key under another local video_id: replace it, or the title shows twice.
+        existingFavorite?.takeIf { it.id != video.id }?.let { old ->
+            database.writableDatabase.delete(FAVORITES_TABLE, "video_id = ?", arrayOf(old.id))
+        }
         database.writableDatabase.insertWithOnConflict(FAVORITES_TABLE, null, ContentValues().apply {
             put("video_id", video.id); put("video_json", videoToJson(video).toString()); put("added_at", envelope.updatedAt)
         }, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
     private fun historySyncKey(video: RemoteVideo): String? {
-        val source = sources().firstOrNull { it.id == video.sourceId } ?: return null
+        val source = knownSources().firstOrNull { it.id == video.sourceId } ?: return null
         return "${hubSourceKey(source.api)}:${syncEncode(video.remoteId)}"
     }
 
