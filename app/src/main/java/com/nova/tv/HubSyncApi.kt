@@ -125,6 +125,13 @@ internal class HubSyncApi(private val credentials: DeviceCredentialStore) {
         "POST", path("/device/sync/rebuild"), createRebuildRequest(knownGeneration, cursor, limit), trigger = trigger
     )
 
+    /** Read-only: lists this source's live records. Does not touch generation or cursors. */
+    fun sourceRecords(sourceKey: String, cursor: Long, trigger: SyncTrigger): HubHttpReply = request(
+        "GET",
+        path("/device/sync/records?source_key=${java.net.URLEncoder.encode(sourceKey, "UTF-8").replace("+", "%20")}&cursor=$cursor&limit=500"),
+        trigger = trigger
+    )
+
     fun settings(trigger: SyncTrigger): HubHttpReply = request("GET", path("/device/settings"), trigger = trigger)
 
     fun createInputSession(): HubHttpReply = request("POST", path("/device/input-sessions"))

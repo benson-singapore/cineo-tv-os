@@ -3,6 +3,8 @@ package com.nova.tv
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -13,6 +15,8 @@ import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.min
 
 private class UnresolvedWatchOutbox : IllegalStateException()
+
+private const val HUANGGUO_BACKFILL = "huangguo_backfill"
 
 internal class HubSyncEngine(
     context: Context,
@@ -36,6 +40,51 @@ internal class HubSyncEngine(
     private var pendingPushJob: kotlinx.coroutines.Job? = null
     private val favoritePushJobs = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.Job>()
     private val actions = HubSyncActions(::pushOutbox, ::pullAndApply) { trigger -> pushAll(trigger = trigger) }
+
+    init {
+        // Covers a configuration typed in on this TV, which no pull would otherwise follow.
+        retryScope.launch {
+            HuangguoCloud.revision.drop(1).collectLatest {
+                if (!bindingReady()) return@collectLatest
+                if (repository.shortDramaSource() == null) forgetHuangguoBackfill()
+                else {
+                    delay(1_000L)
+                    if (huangguoBackfillMarker(credentials.bindingInstance)
+                            ?.let { it != database.readSyncState(HUANGGUO_BACKFILL) } == true) {
+                        retryScope.launch { pullAndApply(SyncTrigger.MANUAL_PULL) }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun huangguoBackfillMarker(binding: String): String? =
+        repository.shortDramaSource()?.let { "$binding|${hubSourceKey(it.api)}" }
+
+    private fun forgetHuangguoBackfill() = database.writeSyncState(mapOf(HUANGGUO_BACKFILL to ""))
+
+    /**
+     * Records for this source that arrived before it was configured were skipped while the
+     * cursor moved on, so read the Hub's current records for it once. The cursor, the
+     * baseline and other sources are not touched.
+     */
+    private fun backfillHuangguo(trigger: SyncTrigger, binding: String) {
+        val source = repository.shortDramaSource() ?: return
+        val marker = huangguoBackfillMarker(binding) ?: return
+        if (database.readSyncState(HUANGGUO_BACKFILL) == marker) return
+        // Old Hubs without the read-only endpoint answer 404: skip without a marker, so a
+        // later pull retries. Rebuild is never used here because it bumps the account generation.
+        val records = fetchSourceRecords(hubSourceKey(source.api)) { cursor ->
+            val reply = api.sourceRecords(hubSourceKey(source.api), cursor, trigger)
+            if (reply.status == 404) return@fetchSourceRecords null
+            requireSuccess(reply)
+            reply.envelope.data ?: JSONObject()
+        } ?: return
+        check(requireBinding() == binding) { "绑定已变更" }
+        repository.applyRemoteSyncEnvelopes(records, credentials.deviceId.orEmpty(), isSnapshot = true)
+        repository.recordConfirmedWatch(records)
+        database.writeSyncState(mapOf(HUANGGUO_BACKFILL to marker))
+    }
 
     suspend fun bind(baseUrl: String, pin: String): SyncStatus {
         val normalizedPin = pin.filter(Char::isDigit)
@@ -129,14 +178,10 @@ internal class HubSyncEngine(
             mutex.withLock { withContext(Dispatchers.IO) {
                 try {
                     check(requireBinding() == requestedBinding) { "绑定已变更" }
-                    try { pullPages(trigger) } catch (failure: HubApiException) {
-                        if (failure.failure != HubFailure.ResyncRequired) throw failure
-                        rebuildSnapshot(trigger)
-                    }
-                    val deleteBaseline = database.readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
-                    database.readSyncOutbox(Int.MAX_VALUE, credentials.generation, deleteBaseline)
-                        .filter(::isVerifiedHistoryDeletion)
-                        .forEach { pendingSinglePushes.put(it, SyncTrigger.RETRY, requestedBinding) }
+                    // Pages read without the source configured drop its records.
+                    if (repository.shortDramaSource() == null) forgetHuangguoBackfill()
+                    // Settings (including the 红果 config) come before the history pages, so a
+                    // failing page cannot keep the config from arriving.
                     val errors = refreshCloudComponents(
                         applySettings = { applyCloudSettings(trigger) },
                         refreshOrbit = { orbitRepository?.refreshPlugins() },
@@ -145,8 +190,26 @@ internal class HubSyncEngine(
                             check(requireBinding() == requestedBinding) { "绑定已变更" }
                         }
                     )
-                    if (errors.isNotEmpty()) {
-                        val message = errors.joinToString("；")
+                    try { pullPages(trigger) } catch (failure: HubApiException) {
+                        if (failure.failure != HubFailure.ResyncRequired) throw failure
+                        rebuildSnapshot(trigger)
+                    }
+                    val deleteBaseline = database.readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
+                    database.readSyncOutbox(Int.MAX_VALUE, credentials.generation, deleteBaseline)
+                        .filter(::isVerifiedHistoryDeletion)
+                        .forEach { pendingSinglePushes.put(it, SyncTrigger.RETRY, requestedBinding) }
+                    val restoreError = try {
+                        backfillHuangguo(trigger, requestedBinding)
+                        null
+                    } catch (failure: HubApiException) {
+                        if (failure.failure == HubFailure.DeviceRevoked) throw failure
+                        "红果短剧记录恢复失败，下次拉取重试"
+                    } catch (_: Exception) {
+                        "红果短剧记录恢复失败，下次拉取重试"
+                    }
+                    val problems = errors + listOfNotNull(restoreError)
+                    if (problems.isNotEmpty()) {
+                        val message = problems.joinToString("；")
                         credentials.markFailure(message)
                         SyncStatus("部分更新", message)
                     } else {
@@ -550,7 +613,10 @@ internal class HubSyncEngine(
         requireSuccess(reply)
         val data = reply.envelope.data ?: throw IllegalStateException("云端设置为空")
         check(requireBinding() == binding) { "绑定已变更" }
+        // Each part is applied on its own: a bad value in one must not block the other.
+        val huangguo = runCatching { repository.huangguo.applyCloudSettings(binding, data) }
         tmdbSettings.applyRefreshedCloudValues(binding, data)
+        huangguo.getOrThrow()
     }
 
     private fun requireSuccess(reply: HubHttpReply) {
@@ -574,5 +640,30 @@ internal class HubSyncEngine(
     companion object {
         internal fun formatLocalTime(time: Long): String = java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault())
             .format(java.util.Date(time))
+    }
+}
+
+/**
+ * All live records the Hub holds for one source key, paged by seq through the read-only
+ * records endpoint. Returns null when the Hub does not offer that endpoint (404).
+ */
+internal fun fetchSourceRecords(
+    sourceKey: String,
+    fetchPage: (cursor: Long) -> JSONObject?
+): List<SyncEnvelope>? {
+    val records = mutableListOf<SyncEnvelope>()
+    var cursor = 0L
+    while (true) {
+        val data = fetchPage(cursor) ?: return null
+        val items = data.optJSONArray("items") ?: JSONArray()
+        (0 until items.length()).map { items.getJSONObject(it).toSyncEnvelope() }
+            .filterTo(records) {
+                it.entity in setOf("favorite", "history", "progress") && !it.deleted &&
+                    it.key.startsWith("$sourceKey:")
+            }
+        if (!data.optBoolean("has_more")) return records
+        val next = data.optLong("next_seq", cursor)
+        require(next > cursor) { "records cursor did not advance" }
+        cursor = next
     }
 }
