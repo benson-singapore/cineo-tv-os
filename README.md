@@ -117,7 +117,7 @@ TV 端采用 **Kotlin + Jetpack Compose for TV + Media3** 独立实现。这里�
 
 - Android Studio，以及项目配置对应的 Android SDK / Build Tools。
 - 支持 TV Launcher 的 Android TV 模拟器或可调试的电视设备。
-- 使用仓库内的 Gradle Wrapper；当前 Gradle Daemon 工具链声明为 **JDK 25**，Java 源码兼容级别为 **11**。
+- 使用仓库内的 Gradle Wrapper；构建需要 **JDK 17 或更高版本**，Java 源码兼容级别为 **11**。
 
 | 工程配置 | 当前值 |
 | --- | --- |
