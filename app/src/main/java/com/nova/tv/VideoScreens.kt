@@ -40,7 +40,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.blur
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
@@ -49,7 +48,6 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -807,30 +805,18 @@ private fun RemoteHomeHero(
     val displayVideo = metadata.displayVideo(video)
     val artworkUrl = metadata?.backdropUrl?.takeIf(String::isNotBlank) ?: displayVideo.posterUrl
     val configuration = tmdbRepository?.configurationRevision?.collectAsState()?.value
-    var artwork by remember(artworkUrl, configuration) { mutableStateOf<LoadedArtwork?>(null) }
+    var artwork by remember(artworkUrl, configuration) { mutableStateOf<ImageBitmap?>(null) }
     val secondaryFocusRequester = remember(video.id) { FocusRequester() }
     LaunchedEffect(artworkUrl, configuration) {
         artwork = loadArtwork(artworkUrl, tmdbRepository) ?: loadArtwork(video.posterUrl)
     }
     Box(Modifier.fillMaxWidth().height(420.dp).clipToBounds()) {
         val loadedArtwork = artwork
-        val portraitArtwork = loadedArtwork?.let { it.image.height > it.image.width } == true
         if (loadedArtwork != null) {
             Image(
-                loadedArtwork.image,
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize()
-                    .graphicsLayer { scaleX = 1.16f; scaleY = 1.22f }
-                    .blur(42.dp),
-                contentScale = ContentScale.Crop
-            )
-            Box(Modifier.fillMaxSize().background(loadedArtwork.dominantColor.copy(alpha = .20f)))
-            Image(
-                loadedArtwork.image,
+                loadedArtwork,
                 contentDescription = video.title,
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    alpha = if (portraitArtwork) .72f else .58f
-                },
+                modifier = Modifier.fillMaxSize(),
                 contentScale = ContentScale.Crop
             )
         } else {
@@ -2383,7 +2369,7 @@ internal fun RemoteVideoDetailScreen(
     }
     val episodePoster = tmdbDetails?.posterUrl?.takeIf(String::isNotBlank) ?: video.posterUrl
     val heroArtworkUrl = tmdbDetails?.backdropUrl?.takeIf(String::isNotBlank) ?: video.posterUrl
-    var heroArtwork by remember(heroArtworkUrl, tmdbConfiguration) { mutableStateOf<LoadedArtwork?>(null) }
+    var heroArtwork by remember(heroArtworkUrl, tmdbConfiguration) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(heroArtworkUrl, video.posterUrl, tmdbConfiguration) {
         heroArtwork = loadArtwork(heroArtworkUrl, tmdbRepository) ?: loadArtwork(video.posterUrl)
     }
@@ -2414,18 +2400,11 @@ internal fun RemoteVideoDetailScreen(
             Box(Modifier.fillMaxWidth().height(420.dp).clipToBounds()) {
                 val artwork = heroArtwork
                 if (artwork != null) {
+                    val portraitArtwork = artwork.height > artwork.width
                     Image(
-                        artwork.image,
+                        artwork,
                         contentDescription = null,
-                        modifier = Modifier.fillMaxSize().graphicsLayer { scaleX = 1.16f; scaleY = 1.22f }.blur(42.dp),
-                        contentScale = ContentScale.Crop
-                    )
-                    Box(Modifier.fillMaxSize().background(artwork.dominantColor.copy(alpha = .20f)))
-                    val portraitArtwork = artwork.image.height > artwork.image.width
-                    Image(
-                        artwork.image,
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize().graphicsLayer { alpha = if (portraitArtwork) .72f else .58f },
+                        modifier = Modifier.fillMaxSize(),
                         alignment = if (portraitArtwork) androidx.compose.ui.BiasAlignment(0f, -.5f) else Alignment.Center,
                         contentScale = ContentScale.Crop
                     )
@@ -3518,19 +3497,17 @@ internal fun RemoteArtwork(url: String, title: String, modifier: Modifier = Modi
     fallbackTextSize: androidx.compose.ui.unit.TextUnit = 44.sp, contentScale: ContentScale = ContentScale.Crop) {
     val tmdbRepository = LocalTmdbMetadataRepository.current
     val configuration = tmdbRepository?.configurationRevision?.collectAsState()?.value
-    var artwork by remember(url, fallbackUrl, configuration) { mutableStateOf<LoadedArtwork?>(null) }
+    var artwork by remember(url, fallbackUrl, configuration) { mutableStateOf<ImageBitmap?>(null) }
     LaunchedEffect(url, fallbackUrl, tmdbRepository, configuration) {
         artwork = loadArtwork(url, tmdbRepository) ?: loadArtwork(fallbackUrl, tmdbRepository)
     }
     Box(modifier.background(Brush.linearGradient(listOf(Color(0xFF334354), Color(0xFF151B27)))), contentAlignment = Alignment.Center) {
-        if (artwork != null) Image(artwork!!.image, contentDescription = title, modifier = Modifier.fillMaxSize(), contentScale = contentScale)
+        if (artwork != null) Image(artwork!!, contentDescription = title, modifier = Modifier.fillMaxSize(), contentScale = contentScale)
         else Text(title.trim().take(1), color = Color.White.copy(alpha = .72f), fontSize = fallbackTextSize, fontWeight = FontWeight.Bold)
     }
 }
 
-private data class LoadedArtwork(val image: ImageBitmap, val dominantColor: Color)
-
-private suspend fun loadArtwork(url: String, tmdbRepository: TmdbMetadataRepository? = null): LoadedArtwork? {
+private suspend fun loadArtwork(url: String, tmdbRepository: TmdbMetadataRepository? = null): ImageBitmap? {
     if (url.isBlank()) return null
     return withContext(Dispatchers.IO) {
         runCatching {
@@ -3547,32 +3524,7 @@ private suspend fun loadArtwork(url: String, tmdbRepository: TmdbMetadataReposit
                         } else null
                 }.getOrNull()
             } ?: return@runCatching null
-            val stepX = (bitmap.width / 24).coerceAtLeast(1)
-            val stepY = (bitmap.height / 24).coerceAtLeast(1)
-            var red = 0L
-            var green = 0L
-            var blue = 0L
-            var count = 0L
-            var y = 0
-            while (y < bitmap.height) {
-                var x = 0
-                while (x < bitmap.width) {
-                    val pixel = bitmap.getPixel(x, y)
-                    if (android.graphics.Color.alpha(pixel) > 127) {
-                        red += android.graphics.Color.red(pixel)
-                        green += android.graphics.Color.green(pixel)
-                        blue += android.graphics.Color.blue(pixel)
-                        count++
-                    }
-                    x += stepX
-                }
-                y += stepY
-            }
-            val denominator = count.coerceAtLeast(1L).toFloat() * 255f
-            LoadedArtwork(
-                image = bitmap.asImageBitmap(),
-                dominantColor = Color(red / denominator, green / denominator, blue / denominator)
-            )
+            bitmap.asImageBitmap()
         }.getOrNull()
     }
 }
