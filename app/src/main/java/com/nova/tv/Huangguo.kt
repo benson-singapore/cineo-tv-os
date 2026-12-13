@@ -251,6 +251,73 @@ internal fun parseHuangguoQualities(info: JSONObject, baseUrl: String): List<Hua
 internal fun onePerName(qualities: List<HuangguoQuality>): List<HuangguoQuality> =
     qualities.groupBy { it.name }.values.map { same -> same.firstOrNull { it.codec.contains("264") } ?: same.first() }
 
+/** What the player panel shows for one episode's resolutions. */
+internal sealed interface HuangguoQualityStatus {
+    object Loading : HuangguoQualityStatus
+    data class Ready(val qualities: List<HuangguoQuality>) : HuangguoQualityStatus
+    data class Failed(val message: String) : HuangguoQualityStatus
+}
+
+/** Runs [load] and reports its outcome. A failure keeps its reason; no rendition is made up. */
+internal fun loadHuangguoQualityStatus(load: () -> List<HuangguoQuality>): HuangguoQualityStatus =
+    try {
+        HuangguoQualityStatus.Ready(load())
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        HuangguoQualityStatus.Failed(error.message?.takeIf { it.isNotBlank() } ?: "无法获取清晰度")
+    }
+
+/**
+ * The status a retry shows at once, or null when no retry should start: only a failed load can be retried,
+ * so a second tap while the load is running does not start another request.
+ */
+internal fun retryHuangguoQualityStatus(current: HuangguoQualityStatus): HuangguoQualityStatus? =
+    if (current is HuangguoQualityStatus.Failed) HuangguoQualityStatus.Loading else null
+
+/**
+ * The label of the one quality control that stays on screen while the status is Loading or Failed. Null when the
+ * panel shows no such control (Ready), so nothing is focusable that has nothing to do.
+ */
+internal fun qualityActionLabel(status: HuangguoQualityStatus): String? = when (status) {
+    HuangguoQualityStatus.Loading -> "正在加载清晰度…"
+    is HuangguoQualityStatus.Failed -> "重试清晰度"
+    is HuangguoQualityStatus.Ready -> null
+}
+
+/**
+ * Whether the viewer has moved focus off the quality control during its own retry's load. Only a real focus change
+ * counts, and only while that load is running: a control leaving the tree when the result arrives is not a move.
+ */
+internal fun viewerMovedQualityFocus(
+    mounted: Boolean,
+    moved: Boolean,
+    pendingAttempt: Int,
+    currentAttempt: Int,
+    status: HuangguoQualityStatus,
+    controlFocused: Boolean
+): Boolean =
+    // A callback from a control that has already left the composition is the system removing it, not the viewer.
+    if (!mounted) {
+        moved
+    } else if (pendingAttempt >= 0 && pendingAttempt == currentAttempt && status is HuangguoQualityStatus.Loading) {
+        !controlFocused
+    } else {
+        moved
+    }
+
+/**
+ * Whether a finished load should take the focus. Only the retry that set [pendingAttempt] may, and only for its own
+ * result (a later request never inherits the mark), and not once the viewer has moved focus with the remote.
+ */
+internal fun shouldHandOffQualityFocus(
+    pendingAttempt: Int,
+    currentAttempt: Int,
+    status: HuangguoQualityStatus,
+    viewerMovedFocus: Boolean
+): Boolean =
+    pendingAttempt >= 0 && pendingAttempt == currentAttempt && status !is HuangguoQualityStatus.Loading && !viewerMovedFocus
+
 /** Height in pixels of a name such as "720p". Anything else is unknown: its meaning is never guessed. */
 internal fun huangguoHeight(name: String): Int? =
     Regex("""(\d{3,4})[pP]""").matchEntire(name.trim())?.groupValues?.get(1)?.toIntOrNull()

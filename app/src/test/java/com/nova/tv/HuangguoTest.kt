@@ -277,10 +277,72 @@ class HuangguoTest {
         assertEquals("https://example.com/m/1080", parsed.first().url)
     }
 
+    // Shape of a play response as the user reported it (no key, no host): four H.264 renditions.
+    @Test fun reportedPlayResponseYieldsEveryRenditionHighestFirst() {
+        val info = JSONObject("""{"default":"720p","duration":207.169,"expiresAt":"2026-12-13T12:47:34Z",
+            "qualities":[
+              {"codec":"h264","height":360,"name":"360p","url":"/api/v1/cenc/NXRN","width":640},
+              {"codec":"h264","height":720,"name":"720p","url":"/api/v1/cenc/_8fd","width":1280},
+              {"codec":"h264","height":540,"name":"540p","url":"/api/v1/cenc/2eh3","width":960},
+              {"codec":"h264","height":480,"name":"480p","url":"/api/v1/cenc/lMOQ","width":854}],
+            "videoId":"7705809687681190936"}""")
+        val parsed = parseHuangguoQualities(info, "https://example.com")
+        assertEquals(listOf("720p", "540p", "480p", "360p"), parsed.map { it.name })
+        assertEquals("https://example.com/api/v1/cenc/_8fd", parsed.first().url)
+        assertEquals(4, (loadHuangguoQualityStatus { parsed } as HuangguoQualityStatus.Ready).qualities.size)
+        assertEquals("720p", chooseHuangguoQuality(parsed, null).name)
+    }
+
     @Test fun noUsableEntryIsAnErrorNotAGuess() {
         val none = JSONObject("""{"qualities":[{"name":"","url":"/x"},{"name":"720p"}]}""")
         assertTrue(runCatching { parseHuangguoQualities(none, "https://example.com") }.isFailure)
         assertTrue(runCatching { parseHuangguoQualities(JSONObject("{}"), "https://example.com") }.isFailure)
+    }
+
+    @Test fun statusReportsMultipleSingleFailedAndRetriedLoads() {
+        val multi = loadHuangguoQualityStatus { ladder }
+        assertEquals(3, (multi as HuangguoQualityStatus.Ready).qualities.size)
+        val single = loadHuangguoQualityStatus { listOf(HuangguoQuality("720p", "u720")) }
+        assertEquals(1, (single as HuangguoQualityStatus.Ready).qualities.size)
+        var calls = 0
+        val load: () -> List<HuangguoQuality> = {
+            calls++
+            if (calls == 1) throw java.io.IOException("红果短剧服务异常（HTTP 500）")
+            ladder
+        }
+        assertEquals(HuangguoQualityStatus.Failed("红果短剧服务异常（HTTP 500）"), loadHuangguoQualityStatus(load))
+        // The retry runs the same load again and succeeds; the failure leaves no state behind.
+        assertEquals(3, (loadHuangguoQualityStatus(load) as HuangguoQualityStatus.Ready).qualities.size)
+        assertEquals(2, calls)
+    }
+
+    @Test fun retryStartsOnlyFromAFailedLoadAndShowsLoadingAtOnce() {
+        assertEquals(HuangguoQualityStatus.Loading, retryHuangguoQualityStatus(HuangguoQualityStatus.Failed("x")))
+        // A tap while a load is running (or after it succeeded) starts no request.
+        assertNull(retryHuangguoQualityStatus(HuangguoQualityStatus.Loading))
+        assertNull(retryHuangguoQualityStatus(HuangguoQualityStatus.Ready(ladder)))
+    }
+
+    @Test fun focusHandoffBelongsOnlyToTheRetryThatSetIt() {
+        val failed = HuangguoQualityStatus.Failed("x")
+        val ready = HuangguoQualityStatus.Ready(ladder)
+        // The retry's own result takes focus.
+        assertTrue(shouldHandOffQualityFocus(pendingAttempt = 2, currentAttempt = 2, status = ready, viewerMovedFocus = false))
+        assertTrue(shouldHandOffQualityFocus(pendingAttempt = 2, currentAttempt = 2, status = failed, viewerMovedFocus = false))
+        // No mark, or a mark from an earlier attempt, never takes focus: nothing residual leaks into a later load.
+        assertFalse(shouldHandOffQualityFocus(pendingAttempt = -1, currentAttempt = 0, status = ready, viewerMovedFocus = false))
+        assertFalse(shouldHandOffQualityFocus(pendingAttempt = 1, currentAttempt = 2, status = ready, viewerMovedFocus = false))
+        // Still loading: wait for the result.
+        assertFalse(shouldHandOffQualityFocus(pendingAttempt = 2, currentAttempt = 2, status = HuangguoQualityStatus.Loading, viewerMovedFocus = false))
+        // The viewer moved focus with the remote: their position wins.
+        assertFalse(shouldHandOffQualityFocus(pendingAttempt = 2, currentAttempt = 2, status = ready, viewerMovedFocus = true))
+    }
+
+    @Test fun oneQualityControlStaysOnScreenWhileLoadingAndOnFailure() {
+        // The control keeps focus through a retry (same place in the panel); a ready list needs none of its own.
+        assertEquals("正在加载清晰度…", qualityActionLabel(HuangguoQualityStatus.Loading))
+        assertEquals("重试清晰度", qualityActionLabel(HuangguoQualityStatus.Failed("x")))
+        assertNull(qualityActionLabel(HuangguoQualityStatus.Ready(ladder)))
     }
 
     @Test fun repeatedNameKeepsOneButtonPreferringH264() {
@@ -305,6 +367,58 @@ class HuangguoTest {
         )
         val parsed = parseHuangguoQualities(info, "https://svc.example.com")
         assertEquals(listOf("https://svc.example.com/api/v1/cenc/a"), parsed.map { it.url })
+    }
+
+    @Test fun leftOrRightWithNoFocusChangeStillHandsFocusBack() {
+        // A direction press with no target does not change focus, so no move is recorded and the result takes focus.
+        val moved = viewerMovedQualityFocus(mounted = true, false, 2, 2, HuangguoQualityStatus.Loading, controlFocused = true)
+        assertFalse(moved)
+        assertTrue(shouldHandOffQualityFocus(2, 2, HuangguoQualityStatus.Ready(ladder), moved))
+    }
+
+    @Test fun realFocusLeavingTheControlDuringLoadIsNotPulledBack() {
+        val moved = viewerMovedQualityFocus(mounted = true, false, 2, 2, HuangguoQualityStatus.Loading, controlFocused = false)
+        assertTrue(moved)
+        assertFalse(shouldHandOffQualityFocus(2, 2, HuangguoQualityStatus.Ready(ladder), moved))
+        assertFalse(shouldHandOffQualityFocus(2, 2, HuangguoQualityStatus.Failed("x"), moved))
+    }
+
+    @Test fun returningToTheControlBeforeTheResultClearsTheMove() {
+        val left = viewerMovedQualityFocus(mounted = true, false, 2, 2, HuangguoQualityStatus.Loading, controlFocused = false)
+        val back = viewerMovedQualityFocus(mounted = true, left, 2, 2, HuangguoQualityStatus.Loading, controlFocused = true)
+        assertFalse(back)
+        assertTrue(shouldHandOffQualityFocus(2, 2, HuangguoQualityStatus.Ready(ladder), back))
+    }
+
+    @Test fun theControlLeavingTheTreeAtReadyIsNotAMove() {
+        // The result removes the control; that focus loss must not be read as the viewer moving.
+        val atReady = viewerMovedQualityFocus(mounted = true, false, 2, 2, HuangguoQualityStatus.Ready(ladder), controlFocused = false)
+        assertFalse(atReady)
+        assertTrue(shouldHandOffQualityFocus(2, 2, HuangguoQualityStatus.Ready(ladder), atReady))
+    }
+
+    @Test fun focusLossFromAControlAlreadyLeavingTheCompositionIsNotAMove() {
+        // Callback delivered after the control was removed: it must not mark the viewer as moving.
+        val afterRemoval = viewerMovedQualityFocus(
+            mounted = false, moved = false, pendingAttempt = 2, currentAttempt = 2,
+            status = HuangguoQualityStatus.Loading, controlFocused = false
+        )
+        assertFalse(afterRemoval)
+        assertTrue(shouldHandOffQualityFocus(2, 2, HuangguoQualityStatus.Ready(ladder), afterRemoval))
+    }
+
+    @Test fun focusEventsWithoutAPendingRetryOfThisAttemptAreIgnored() {
+        // No retry pending, or a mark from an earlier attempt: the move flag is left alone.
+        assertFalse(viewerMovedQualityFocus(mounted = true, false, -1, 0, HuangguoQualityStatus.Loading, controlFocused = false))
+        assertTrue(viewerMovedQualityFocus(mounted = true, true, -1, 0, HuangguoQualityStatus.Loading, controlFocused = true))
+        assertFalse(viewerMovedQualityFocus(mounted = true, false, 1, 2, HuangguoQualityStatus.Loading, controlFocused = false))
+    }
+
+    @Test fun cancellationIsNotReportedAsAFailedLoad() {
+        val cancelled = runCatching {
+            loadHuangguoQualityStatus { throw kotlinx.coroutines.CancellationException("cancelled") }
+        }
+        assertTrue(cancelled.exceptionOrNull() is kotlinx.coroutines.CancellationException)
     }
 
     @Test fun episodeSwitchKeepsTheSeriesPickAndFallsBackPerEpisode() {

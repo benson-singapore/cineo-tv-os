@@ -3090,17 +3090,36 @@ private fun PlayerSurface(
     var showSourceSearch by remember { mutableStateOf(false) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var playbackSpeed by remember(player) { mutableFloatStateOf(1f) }
-    // 红果 resolutions for this episode, loaded once per episode; the viewer can switch them in the panel.
-    var huangguoQualities by remember(url) { mutableStateOf<List<HuangguoQuality>>(emptyList()) }
+    // 红果 resolutions for this episode, loaded per episode; the viewer can switch them in the panel.
+    val isHuangguoUrl = url.startsWith("huangguo:")
+    var huangguoQualityStatus by remember(url) { mutableStateOf<HuangguoQualityStatus>(HuangguoQualityStatus.Loading) }
+    // Bumped by the retry button; each bump loads the episode's resolutions again.
+    var huangguoQualityAttempt by remember(url) { mutableIntStateOf(0) }
+    // The attempt whose result should take focus (set by a retry, -1 when none). Tied to one attempt, so it never
+    // carries over to a later load; the episode switch resets it with the rest of this state.
+    var huangguoFocusHandoffAttempt by remember(url) { mutableIntStateOf(-1) }
+    // Set when the viewer moves focus with the remote while a retry is pending: the handoff is then cancelled.
+    var huangguoViewerMovedFocus by remember(url) { mutableStateOf(false) }
+    // The focus callback is attached to a control that outlives recompositions. It reads the latest values here, and
+    // it is ignored once that control has left the composition (removed at Ready, or the episode changed).
+    val latestHuangguoQualityStatus by rememberUpdatedState(huangguoQualityStatus)
+    val latestHuangguoQualityAttempt by rememberUpdatedState(huangguoQualityAttempt)
+    val latestHuangguoFocusHandoffAttempt by rememberUpdatedState(huangguoFocusHandoffAttempt)
+    val huangguoQualityControlMounted = remember(url) { BooleanArray(1) }
     // The pick belongs to this series only; the next episode of the same series keeps it.
     val huangguoSeriesId = remember(url) { huangguoEpisodeIds(url)?.first }
     var huangguoChoice by remember(url) { mutableStateOf(huangguoSeriesId?.let(HuangguoPlaybackQuality::preferred)) }
-    LaunchedEffect(url) {
-        huangguoQualities = if (url.startsWith("huangguo:")) {
-            runCatching { withContext(Dispatchers.IO) { repository.huangguo.qualities(url) } }.getOrDefault(emptyList())
-        } else emptyList()
+    LaunchedEffect(url, huangguoQualityAttempt) {
+        if (!isHuangguoUrl) return@LaunchedEffect
+        huangguoQualityStatus = withContext(Dispatchers.IO) {
+            loadHuangguoQualityStatus { repository.huangguo.qualities(url) }
+        }
     }
+    val huangguoQualities = (huangguoQualityStatus as? HuangguoQualityStatus.Ready)?.qualities.orEmpty()
     val activeQuality = if (huangguoQualities.isEmpty()) null else chooseHuangguoQuality(huangguoQualities, huangguoChoice).name
+    // The row takes focus when it has a button to show: the loading/retry control, or a choice between several resolutions.
+    val qualityRowActive = isHuangguoUrl &&
+        (qualityActionLabel(huangguoQualityStatus) != null || huangguoQualities.size > 1)
     val selectedQualityFocusRequester = remember { FocusRequester() }
     val availableEpisodes = episodes.ifEmpty { listOf(episode) }
     val hasSeasonPicker = video.sourceId == HUANGGUO_SOURCE_ID
@@ -3271,6 +3290,28 @@ private fun PlayerSurface(
             val targetIndex = displayedCurrentEpisodeIndex.takeIf { it >= 0 } ?: 0
             if (displayedEpisodes.isNotEmpty()) episodeListState.scrollToItem((targetIndex - 3).coerceAtLeast(0))
         }
+    }
+    // After a retry the button that had focus is gone: hand focus to a control that is on screen.
+    // Several resolutions: the selected one. A single one: "切换视频来源", which is always shown.
+    LaunchedEffect(huangguoQualityStatus, huangguoQualityAttempt) {
+        if (huangguoFocusHandoffAttempt != huangguoQualityAttempt || huangguoQualityStatus == HuangguoQualityStatus.Loading) {
+            return@LaunchedEffect
+        }
+        withFrameNanos { }
+        // Checked again after the frame: the viewer may have moved focus meanwhile.
+        val handOff = shouldHandOffQualityFocus(
+            huangguoFocusHandoffAttempt, huangguoQualityAttempt, huangguoQualityStatus, huangguoViewerMovedFocus
+        )
+        huangguoFocusHandoffAttempt = -1
+        if (!handOff) return@LaunchedEffect
+        val status = huangguoQualityStatus
+        val target = when (status) {
+            is HuangguoQualityStatus.Ready ->
+                if (status.qualities.size > 1) selectedQualityFocusRequester else closePanelFocusRequester
+            // The failed state shows the retry button again; keep focus on it.
+            else -> selectedQualityFocusRequester
+        }
+        runCatching { target.requestFocus() }
     }
     LaunchedEffect(showEpisodePanel, currentEpisodeIndex, playerView) {
         if (showEpisodePanel) {
@@ -3618,7 +3659,7 @@ private fun PlayerSurface(
                                 .then(if (playbackSpeed == speed) Modifier.focusRequester(selectedSpeedFocusRequester) else Modifier)
                                 .focusProperties {
                                     up = currentEpisodeFocusRequester
-                                    down = if (huangguoQualities.size > 1) selectedQualityFocusRequester else closePanelFocusRequester
+                                    down = if (qualityRowActive) selectedQualityFocusRequester else closePanelFocusRequester
                                 },
                             onClick = {
                                 playbackSpeed = speed
@@ -3627,35 +3668,91 @@ private fun PlayerSurface(
                         )
                     }
                 }
-                if (huangguoQualities.size > 1) {
-                    // 红果 lists every resolution; a lower one loads faster when binge-watching.
+                if (isHuangguoUrl) {
                     Spacer(Modifier.height(16.dp))
-                    Text("清晰度", color = ScreenMuted, fontSize = 12.sp)
-                    Spacer(Modifier.height(8.dp))
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        huangguoQualities.forEachIndexed { index, quality ->
-                            if (index > 0) Spacer(Modifier.width(7.dp))
-                            PlayerPanelButton(
-                                label = quality.name,
-                                selected = activeQuality == quality.name,
-                                modifier = Modifier
-                                    .then(if (activeQuality == quality.name) Modifier.focusRequester(selectedQualityFocusRequester) else Modifier)
-                                    .focusProperties {
-                                        up = selectedSpeedFocusRequester
-                                        down = closePanelFocusRequester
-                                    },
-                                onClick = {
-                                    if (quality.name != activeQuality) {
-                                        huangguoChoice = quality.name
-                                        huangguoSeriesId?.let { HuangguoPlaybackQuality.choose(it, quality.name) }
-                                        // Same episode, new address: keep the position and continue.
-                                        player.setMediaItem(playbackMediaItem(url, playbackId), player.currentPosition.coerceAtLeast(0L))
-                                        player.prepare()
-                                        player.play()
-                                    }
-                                }
-                            )
+                    when (val status = huangguoQualityStatus) {
+                        HuangguoQualityStatus.Loading -> {
+                            Text("清晰度", color = ScreenMuted, fontSize = 12.sp)
+                            Spacer(Modifier.height(8.dp))
+                            Text("正在加载清晰度…", color = ScreenMuted, fontSize = 12.sp)
                         }
+                        is HuangguoQualityStatus.Failed -> {
+                            Text("清晰度加载失败：${status.message}", color = AccentGold, fontSize = 12.sp)
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        is HuangguoQualityStatus.Ready -> if (huangguoQualities.size == 1) {
+                            // Only one resolution exists for this episode: show it, with no switch to offer.
+                            Text("清晰度", color = ScreenMuted, fontSize = 12.sp)
+                            Spacer(Modifier.height(8.dp))
+                            Text("${huangguoQualities.first().name}（仅此一档）", color = ScreenMuted, fontSize = 12.sp)
+                        } else if (huangguoQualities.size > 1) {
+                        // 红果 lists every resolution; a lower one loads faster when binge-watching.
+                        Text("清晰度", color = ScreenMuted, fontSize = 12.sp)
+                        Spacer(Modifier.height(8.dp))
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            huangguoQualities.forEachIndexed { index, quality ->
+                                if (index > 0) Spacer(Modifier.width(7.dp))
+                                PlayerPanelButton(
+                                    label = quality.name,
+                                    selected = activeQuality == quality.name,
+                                    modifier = Modifier
+                                        .then(if (activeQuality == quality.name) Modifier.focusRequester(selectedQualityFocusRequester) else Modifier)
+                                        .focusProperties {
+                                            up = selectedSpeedFocusRequester
+                                            down = closePanelFocusRequester
+                                        },
+                                    onClick = {
+                                        if (quality.name != activeQuality) {
+                                            huangguoChoice = quality.name
+                                            huangguoSeriesId?.let { HuangguoPlaybackQuality.choose(it, quality.name) }
+                                            // Same episode, new address: keep the position and continue.
+                                            player.setMediaItem(playbackMediaItem(url, playbackId), player.currentPosition.coerceAtLeast(0L))
+                                            player.prepare()
+                                            player.play()
+                                        }
+                                    }
+                                )
+                        }
+                    }
+                        }
+                    }
+                    // One control stays on screen while loading and on failure, at the same place in the tree, so the
+                    // panel keeps focus through a retry and the remote's moves still reach the panel. A click while
+                    // loading starts nothing (the retry returns null).
+                    qualityActionLabel(huangguoQualityStatus)?.let { label ->
+                        DisposableEffect(Unit) {
+                            huangguoQualityControlMounted[0] = true
+                            onDispose { huangguoQualityControlMounted[0] = false }
+                        }
+                        PlayerPanelButton(
+                            label = label,
+                            modifier = Modifier.focusRequester(selectedQualityFocusRequester)
+                                .onFocusChanged { state ->
+                                    // Only a real focus change counts as the viewer moving on; a direction press with no
+                                    // target leaves focus here, and the control leaving the tree at Ready is not a move.
+                                    // Reads the latest status and attempt, not the ones from when this lambda was built.
+                                    huangguoViewerMovedFocus = viewerMovedQualityFocus(
+                                        mounted = huangguoQualityControlMounted[0],
+                                        moved = huangguoViewerMovedFocus,
+                                        pendingAttempt = latestHuangguoFocusHandoffAttempt,
+                                        currentAttempt = latestHuangguoQualityAttempt,
+                                        status = latestHuangguoQualityStatus,
+                                        controlFocused = state.isFocused
+                                    )
+                                }
+                                .focusProperties {
+                                    up = selectedSpeedFocusRequester
+                                    down = closePanelFocusRequester
+                                },
+                            onClick = {
+                                retryHuangguoQualityStatus(huangguoQualityStatus)?.let {
+                                    huangguoQualityStatus = it
+                                    huangguoViewerMovedFocus = false
+                                    huangguoQualityAttempt++
+                                    huangguoFocusHandoffAttempt = huangguoQualityAttempt
+                                }
+                            }
+                        )
                     }
                 }
                 Spacer(Modifier.height(12.dp))
@@ -3663,21 +3760,21 @@ private fun PlayerSurface(
                     PlayerPanelButton(
                         label = "切换视频来源",
                         modifier = Modifier.focusRequester(closePanelFocusRequester)
-                            .focusProperties { up = if (huangguoQualities.size > 1) selectedQualityFocusRequester else selectedSpeedFocusRequester },
+                            .focusProperties { up = if (qualityRowActive) selectedQualityFocusRequester else selectedSpeedFocusRequester },
                         onClick = { showSourceSearch = true }
                     )
                     Spacer(Modifier.width(10.dp))
                     PlayerPanelButton(
                         label = "回到详情页",
                         modifier = Modifier
-                            .focusProperties { up = if (huangguoQualities.size > 1) selectedQualityFocusRequester else selectedSpeedFocusRequester },
+                            .focusProperties { up = if (qualityRowActive) selectedQualityFocusRequester else selectedSpeedFocusRequester },
                         onClick = onExit
                     )
                     Spacer(Modifier.weight(1f))
                     PlayerPanelButton(
                         label = "收起",
                         modifier = Modifier
-                            .focusProperties { up = if (huangguoQualities.size > 1) selectedQualityFocusRequester else selectedSpeedFocusRequester },
+                            .focusProperties { up = if (qualityRowActive) selectedQualityFocusRequester else selectedSpeedFocusRequester },
                         onClick = { showEpisodePanel = false }
                     )
                 }
