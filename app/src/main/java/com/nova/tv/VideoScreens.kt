@@ -2406,6 +2406,8 @@ internal fun RemoteVideoDetailScreen(
     var tmdbLoading by remember(initial.id, tmdbConfiguration) { mutableStateOf(false) }
     var tmdbError by remember(initial.id, tmdbConfiguration) { mutableStateOf<String?>(null) }
     var lineIndex by remember(initial.id) { mutableIntStateOf(0) }
+    // True once the viewer picks a season or line; the play button then follows that choice.
+    var seasonChosen by remember(initial.id) { mutableStateOf(false) }
     var favorite by remember(initial.id) { mutableStateOf(repository.isFavorite(initial.id)) }
     var showAllEpisodes by remember(initial.id) { mutableStateOf(false) }
     var episodesDescending by remember(initial.id) { mutableStateOf(false) }
@@ -2523,6 +2525,9 @@ internal fun RemoteVideoDetailScreen(
     val displayRating = tmdbDetails?.rating?.takeIf { it > 0.0 }?.let { String.format("%.1f", it) }
         ?: video.rating
     val watchRecord = repository.watchRecord(video)
+    // A 红果 season keeps its own record; the chosen season resumes from that one.
+    val seasonRecord = selectedLine?.takeIf { it.seriesId != null }
+        ?.let { line -> repository.watchRecord(huangguoSeasonVideo(video, line)) }
     val resumeTarget = watchRecord?.let { record ->
         if (record.episode.url.isBlank()) {
             resolveSyncedEpisode(record, RemoteVideoDetail(video, lines))
@@ -2533,7 +2538,7 @@ internal fun RemoteVideoDetailScreen(
         }
     }
     val episodeRowState = rememberLazyListState()
-    val rememberedEpisodeIndex = watchRecord?.let { record ->
+    val rememberedEpisodeIndex = (seasonRecord ?: watchRecord)?.let { record ->
         selectedLine?.episodes?.let { episodes ->
             matchingHistoryEpisode(record, episodes)?.let { remembered -> episodes.indexOf(remembered) }
         }
@@ -2554,6 +2559,7 @@ internal fun RemoteVideoDetailScreen(
         PlaybackSourcesDialog(repository, initial, video, onDismiss = { showSources = false }) { resolved ->
             detail = resolved
             lineIndex = 0
+            seasonChosen = false
             error = null
             showSources = false
         }
@@ -2632,16 +2638,27 @@ internal fun RemoteVideoDetailScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
                             val firstEpisode = selectedLine?.episodes?.firstOrNull()
                             val continueTarget = resumeTarget ?: watchRecord?.takeIf { it.episode.url.isNotBlank() }?.let { record ->
-                                PlaybackLine(record.lineName, listOf(record.episode)) to record.episode
+                                PlaybackLine(
+                                    record.lineName, listOf(record.episode),
+                                    seriesId = record.video.remoteId.takeIf { record.video.sourceId == HUANGGUO_SOURCE_ID },
+                                ) to record.episode
+                            }
+                            // A chosen season plays inside itself: its own history, else its first episode.
+                            // Without a choice, the history from any season still resumes as before.
+                            val chosenResume = if (seasonChosen && selectedLine != null) {
+                                seasonRecord?.let { matchingHistoryEpisode(it, selectedLine.episodes) }
+                            } else null
+                            val playTarget: Pair<PlaybackLine, PlaybackEpisode>? = when {
+                                seasonChosen && selectedLine != null -> (chosenResume ?: firstEpisode)?.let { selectedLine to it }
+                                watchRecord != null && continueTarget != null -> continueTarget
+                                else -> firstEpisode?.let { selectedLine to it }
                             }
                             TvActionButton(
-                                if (watchRecord != null) "▶  继续播放" else "▶  播放",
+                                if (playTarget != null && (if (seasonChosen) chosenResume != null else watchRecord != null)) "▶  继续播放" else "▶  播放",
                                 primary = true,
                                 modifier = heroActionFocusModifier().focusRequester(entryFocusRequester)
                             ) {
-                                val target = continueTarget
-                                if (watchRecord != null && target != null) onPlay(video, target.first, target.second, entryFocusRequester)
-                                else if (firstEpisode != null) onPlay(video, selectedLine, firstEpisode, entryFocusRequester)
+                                playTarget?.let { (line, episode) -> onPlay(video, line, episode, entryFocusRequester) }
                             }
                             TvActionButton(
                                 if (favorite) "✓ 已收藏" else "＋ 加入收藏",
@@ -2694,7 +2711,7 @@ internal fun RemoteVideoDetailScreen(
                                             down = viewAllEpisodesFocusRequester
                                         }
                                     }
-                            ) { lineIndex = index }
+                            ) { lineIndex = index; seasonChosen = true }
                         }
                     }
                     Spacer(Modifier.height(24.dp))
@@ -2934,6 +2951,7 @@ internal fun TvVideoPlayerScreen(
     startPositionMs: Long = 0L,
     onPlaybackError: () -> Unit = {},
     onSelectEpisode: (PlaybackEpisode) -> Unit,
+    onSelectSeasonEpisode: (PlaybackLine, PlaybackEpisode) -> Unit = { _, _ -> },
     onExit: () -> Unit,
     onSwitchSource: (RemoteVideo, PlaybackLine, PlaybackEpisode, Long) -> Unit,
     onProgress: (Long, Long) -> Unit,
@@ -2967,6 +2985,7 @@ internal fun TvVideoPlayerScreen(
             onAutoNext = onAutoNext,
             startPositionMs = startPositionMs,
             onSelectEpisode = onSelectEpisode,
+            onSelectSeasonEpisode = onSelectSeasonEpisode,
             onExit = onExit,
             onError = { playbackError = it; onPlaybackError() },
             onProgress = onProgress,
@@ -3003,6 +3022,7 @@ private fun PlayerSurface(
     onAutoNext: (PreparedPlaybackNext) -> Unit,
     startPositionMs: Long,
     onSelectEpisode: (PlaybackEpisode) -> Unit,
+    onSelectSeasonEpisode: (PlaybackLine, PlaybackEpisode) -> Unit,
     onExit: () -> Unit,
     onError: (String) -> Unit,
     onProgress: (Long, Long) -> Unit,
@@ -3011,9 +3031,9 @@ private fun PlayerSurface(
     val context = LocalContext.current
     val playbackId = orbitPlaybackIdentity(orbitSelection, url)
     val player = remember {
-        // 红果短剧 media can take over 10s to send its first byte, past the 8s HTTP default.
+        // 红果短剧 media can take far longer than the 8s HTTP default to start, especially at high resolution.
         val http = DefaultHttpDataSource.Factory().apply {
-            if (url.startsWith("huangguo:")) setConnectTimeoutMs(15_000).setReadTimeoutMs(30_000)
+            if (url.startsWith("huangguo:")) setConnectTimeoutMs(30_000).setReadTimeoutMs(60_000)
         }
         ExoPlayer.Builder(context)
         .setMediaSourceFactory(DefaultMediaSourceFactory(DataSource.Factory {
@@ -3064,11 +3084,45 @@ private fun PlayerSurface(
         onDispose { orbitPlaybackLifecycle?.removeObserver(observer) }
     }
     val selectEpisodeCallback by rememberUpdatedState(onSelectEpisode)
+    val selectSeasonEpisodeCallback by rememberUpdatedState(onSelectSeasonEpisode)
     var showEpisodePanel by remember { mutableStateOf(false) }
+    var showSeasonPicker by remember { mutableStateOf(false) }
     var showSourceSearch by remember { mutableStateOf(false) }
     var playerView by remember { mutableStateOf<PlayerView?>(null) }
     var playbackSpeed by remember(player) { mutableFloatStateOf(1f) }
+    // 红果 resolutions for this episode, loaded once per episode; the viewer can switch them in the panel.
+    var huangguoQualities by remember(url) { mutableStateOf<List<HuangguoQuality>>(emptyList()) }
+    // The pick belongs to this series only; the next episode of the same series keeps it.
+    val huangguoSeriesId = remember(url) { huangguoEpisodeIds(url)?.first }
+    var huangguoChoice by remember(url) { mutableStateOf(huangguoSeriesId?.let(HuangguoPlaybackQuality::preferred)) }
+    LaunchedEffect(url) {
+        huangguoQualities = if (url.startsWith("huangguo:")) {
+            runCatching { withContext(Dispatchers.IO) { repository.huangguo.qualities(url) } }.getOrDefault(emptyList())
+        } else emptyList()
+    }
+    val activeQuality = if (huangguoQualities.isEmpty()) null else chooseHuangguoQuality(huangguoQualities, huangguoChoice).name
+    val selectedQualityFocusRequester = remember { FocusRequester() }
     val availableEpisodes = episodes.ifEmpty { listOf(episode) }
+    val hasSeasonPicker = video.sourceId == HUANGGUO_SOURCE_ID
+    var seasonLines by remember(video.sourceId, video.id) { mutableStateOf(emptyList<PlaybackLine>()) }
+    var seasonPickerLoading by remember(video.sourceId, video.id) { mutableStateOf(false) }
+    var seasonPickerError by remember(video.sourceId, video.id) { mutableStateOf<String?>(null) }
+    var seasonEpisodeLoadingId by remember(video.sourceId, video.id) { mutableStateOf<String?>(null) }
+    var seasonEpisodeError by remember(video.sourceId, video.id) { mutableStateOf<String?>(null) }
+    var selectedSeasonId by remember(video.sourceId, video.id, lineName, episode.url) {
+        mutableStateOf(huangguoEpisodeIds(episode.url)?.first)
+    }
+    val currentSeasonId = huangguoEpisodeIds(episode.url)?.first
+        ?: seasonLines.firstOrNull { it.name == lineName }?.seriesId
+    val selectedSeasonLine = seasonLines.firstOrNull { it.seriesId == selectedSeasonId }
+        ?: seasonLines.firstOrNull { it.seriesId == currentSeasonId }
+        ?: seasonLines.firstOrNull { it.name == lineName }
+    val browsingCurrentSeason = selectedSeasonLine == null || selectedSeasonLine.seriesId == currentSeasonId ||
+        selectedSeasonLine.name == lineName
+    val displayedEpisodes = if (hasSeasonPicker && selectedSeasonLine != null) {
+        selectedSeasonLine.episodes.ifEmpty { if (browsingCurrentSeason) availableEpisodes else emptyList() }
+    } else availableEpisodes
+    val displayedCurrentEpisodeIndex = displayedEpisodes.indexOfFirst { it.url == episode.url }
     val orbitEpisodes = orbitSession?.discovery?.episodes.orEmpty()
     val currentOrbitIndex = orbitEpisodes.indexOfFirst { it.id == orbitSelection?.episode?.id }
     val currentEpisodeIndex = if (orbitSelection != null) currentOrbitIndex.coerceAtLeast(0)
@@ -3078,10 +3132,16 @@ private fun PlayerSurface(
     var orbitActionError by remember { mutableStateOf<String?>(null) }
     val episodeListState = rememberLazyListState((currentEpisodeIndex - 3).coerceAtLeast(0))
     val currentEpisodeFocusRequester = remember { FocusRequester() }
+    val seasonSelectFocusRequester = remember { FocusRequester() }
+    val seasonOptionFocusRequester = remember { FocusRequester() }
+    val seasonModalCloseFocusRequester = remember { FocusRequester() }
     val selectedSpeedFocusRequester = remember { FocusRequester() }
     val closePanelFocusRequester = remember { FocusRequester() }
     val showPanelState = rememberUpdatedState(showEpisodePanel)
-    val openPanelCallback = rememberUpdatedState<() -> Unit>({ showEpisodePanel = true })
+    val openPanelCallback = rememberUpdatedState<() -> Unit>({
+        selectedSeasonId = currentSeasonId
+        showEpisodePanel = true
+    })
     val canGoPrevious = if (orbitSelection != null) currentOrbitIndex > 0 else currentEpisodeIndex > 0
     val canGoNext = if (orbitSelection != null) currentOrbitIndex >= 0 &&
         (currentOrbitIndex + 1 < orbitEpisodes.size || orbitSession?.discovery?.canLoadMore == true)
@@ -3114,13 +3174,77 @@ private fun PlayerSurface(
             finally { orbitActionLoading = false }
         }
     }
+
+    fun closeSeasonPicker() {
+        showSeasonPicker = false
+        playerScope.launch {
+            withFrameNanos { }
+            runCatching { seasonSelectFocusRequester.requestFocus() }
+        }
+    }
+
+    fun openSeasonPicker() {
+        if (selectedSeasonId == null) {
+            selectedSeasonId = currentSeasonId ?: seasonLines.firstOrNull { it.name == lineName }?.seriesId
+        }
+        seasonPickerError = null
+        showSeasonPicker = true
+        if (seasonLines.isEmpty() && !seasonPickerLoading) {
+            seasonPickerLoading = true
+            playerScope.launch {
+                try {
+                    val loaded = repository.detail(video).lines.filter { it.seriesId != null }
+                    val activeId = huangguoEpisodeIds(episode.url)?.first
+                    val options = loaded.map { line ->
+                        if (line.seriesId == activeId || line.name == lineName) line.copy(episodes = availableEpisodes) else line
+                    }
+                    seasonLines = options
+                    if (selectedSeasonId == null) {
+                        selectedSeasonId = options.firstOrNull { it.seriesId == activeId || it.name == lineName }?.seriesId
+                    }
+                    if (options.isEmpty()) seasonPickerError = "没有可切换的季"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    seasonPickerError = "无法加载季列表，请重试"
+                } finally {
+                    seasonPickerLoading = false
+                }
+            }
+        }
+    }
+
+    fun chooseSeason(line: PlaybackLine) {
+        val seriesId = line.seriesId ?: return
+        selectedSeasonId = seriesId
+        seasonEpisodeError = null
+        closeSeasonPicker()
+        if (line.episodes.isEmpty() && seasonEpisodeLoadingId != seriesId) {
+            seasonEpisodeLoadingId = seriesId
+            playerScope.launch {
+                try {
+                    val filled = repository.fillLine(video, line)
+                    seasonLines = seasonLines.map { if (it.seriesId == seriesId) filled else it }
+                    if (filled.episodes.isEmpty()) seasonEpisodeError = "这一季暂无可用剧集"
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    seasonEpisodeError = "无法加载这一季的剧集，请重试"
+                } finally {
+                    if (seasonEpisodeLoadingId == seriesId) seasonEpisodeLoadingId = null
+                }
+            }
+        }
+    }
     val previousCallback = rememberUpdatedState<() -> Unit>({ changeEpisode(false) })
     val nextCallback = rememberUpdatedState<() -> Unit>({ changeEpisode(true) })
 
     var controllerVisible by remember { mutableStateOf(false) }
     var backPressedAt by remember(playbackId) { mutableStateOf<Long?>(null) }
     BackHandler {
-        if (showEpisodePanel) {
+        if (showSeasonPicker) {
+            closeSeasonPicker()
+        } else if (showEpisodePanel) {
             showEpisodePanel = false
             playerView?.hideController()
             backPressedAt = null
@@ -3142,9 +3266,10 @@ private fun PlayerSurface(
         }
     }
 
-    LaunchedEffect(showEpisodePanel, currentEpisodeIndex) {
+    LaunchedEffect(showEpisodePanel, currentEpisodeIndex, selectedSeasonId, displayedEpisodes.size) {
         if (showEpisodePanel) {
-            episodeListState.scrollToItem((currentEpisodeIndex - 3).coerceAtLeast(0))
+            val targetIndex = displayedCurrentEpisodeIndex.takeIf { it >= 0 } ?: 0
+            if (displayedEpisodes.isNotEmpty()) episodeListState.scrollToItem((targetIndex - 3).coerceAtLeast(0))
         }
     }
     LaunchedEffect(showEpisodePanel, currentEpisodeIndex, playerView) {
@@ -3153,6 +3278,13 @@ private fun PlayerSurface(
             runCatching { currentEpisodeFocusRequester.requestFocus() }
         } else {
             playerView?.requestFocus()
+        }
+    }
+    LaunchedEffect(showSeasonPicker, seasonPickerLoading, seasonLines.size, seasonPickerError) {
+        if (showSeasonPicker && !seasonPickerLoading) {
+            withFrameNanos { }
+            if (seasonLines.any { it.seriesId == selectedSeasonId }) runCatching { seasonOptionFocusRequester.requestFocus() }
+            else runCatching { seasonModalCloseFocusRequester.requestFocus() }
         }
     }
 
@@ -3355,10 +3487,31 @@ private fun PlayerSurface(
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text("选集", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.width(12.dp))
+                    if (hasSeasonPicker) {
+                        PlayerPanelButton(
+                            label = "${selectedSeasonLine?.name ?: lineName}　▾",
+                            modifier = Modifier.focusRequester(seasonSelectFocusRequester)
+                                .focusProperties { down = currentEpisodeFocusRequester },
+                            onClick = { openSeasonPicker() }
+                        )
+                    }
+                    Spacer(Modifier.weight(1f))
                     val status = if (orbitSelection != null) {
                         val current = if (currentOrbitIndex >= 0) "第 ${currentOrbitIndex + 1} 集" else orbitSelection.episode.title
                         val total = if (orbitSession?.discovery?.hasMore == false) "共 ${orbitEpisodes.size} 集" else "已加载 ${orbitEpisodes.size} 集"
                         "$current  /  $total"
+                    } else if (hasSeasonPicker) {
+                        val count = displayedEpisodes.size
+                        val countLabel = when {
+                            seasonEpisodeLoadingId != null && seasonEpisodeLoadingId == selectedSeasonLine?.seriesId -> "剧集加载中…"
+                            count == 0 -> seasonEpisodeError ?: "暂无剧集"
+                            !browsingCurrentSeason -> "共 $count 集"
+                            else -> {
+                                val currentNumber = episodeNumber(episode.title) ?: currentEpisodeIndex + 1
+                                "第 $currentNumber 集  /  共 $count 集"
+                            }
+                        }
+                        countLabel
                     } else {
                         val currentNumber = episodeNumber(episode.title) ?: currentEpisodeIndex + 1
                         "第 $currentNumber 集  /  共 ${availableEpisodes.size} 集"
@@ -3417,18 +3570,36 @@ private fun PlayerSurface(
                                 })
                         }
                     } else {
-                        itemsIndexed(availableEpisodes, key = { _, item -> item.url }) { index, item ->
-                            val number = episodeNumber(item.title) ?: index + 1
-                            PlayerPanelButton(
-                                label = "$number", selected = index == currentEpisodeIndex,
-                                modifier = Modifier.width(64.dp)
-                                    .then(if (index == currentEpisodeIndex) Modifier.focusRequester(currentEpisodeFocusRequester) else Modifier)
-                                    .focusProperties { down = selectedSpeedFocusRequester },
-                                onClick = {
-                                    if (player.duration > 0) progressCallback(player.currentPosition.coerceAtLeast(0L), player.duration)
-                                    selectEpisodeCallback(item)
-                                }
-                            )
+                        val line = selectedSeasonLine
+                        if (hasSeasonPicker && displayedEpisodes.isEmpty()) {
+                            item(key = "season-episodes-empty") {
+                                Text(
+                                    if (seasonEpisodeLoadingId != null && seasonEpisodeLoadingId == selectedSeasonLine?.seriesId) "正在加载这一季的剧集…"
+                                    else seasonEpisodeError ?: "这一季暂无可用剧集",
+                                    color = ScreenMuted,
+                                    fontSize = 12.sp,
+                                    modifier = Modifier.padding(vertical = 10.dp)
+                                )
+                            }
+                        } else {
+                            itemsIndexed(displayedEpisodes, key = { _, item -> item.url }) { index, item ->
+                                val number = episodeNumber(item.title) ?: index + 1
+                                val focusIndex = if (displayedCurrentEpisodeIndex >= 0) displayedCurrentEpisodeIndex else 0
+                                PlayerPanelButton(
+                                    label = "$number", selected = item.url == episode.url,
+                                    modifier = Modifier.width(64.dp)
+                                        .then(if (index == focusIndex) Modifier.focusRequester(currentEpisodeFocusRequester) else Modifier)
+                                        .focusProperties {
+                                            if (hasSeasonPicker) up = seasonSelectFocusRequester
+                                            down = selectedSpeedFocusRequester
+                                        },
+                                    onClick = {
+                                        if (player.duration > 0) progressCallback(player.currentPosition.coerceAtLeast(0L), player.duration)
+                                        if (hasSeasonPicker && line != null) selectSeasonEpisodeCallback(line, item)
+                                        else selectEpisodeCallback(item)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -3447,7 +3618,7 @@ private fun PlayerSurface(
                                 .then(if (playbackSpeed == speed) Modifier.focusRequester(selectedSpeedFocusRequester) else Modifier)
                                 .focusProperties {
                                     up = currentEpisodeFocusRequester
-                                    down = closePanelFocusRequester
+                                    down = if (huangguoQualities.size > 1) selectedQualityFocusRequester else closePanelFocusRequester
                                 },
                             onClick = {
                                 playbackSpeed = speed
@@ -3456,28 +3627,103 @@ private fun PlayerSurface(
                         )
                     }
                 }
+                if (huangguoQualities.size > 1) {
+                    // 红果 lists every resolution; a lower one loads faster when binge-watching.
+                    Spacer(Modifier.height(16.dp))
+                    Text("清晰度", color = ScreenMuted, fontSize = 12.sp)
+                    Spacer(Modifier.height(8.dp))
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        huangguoQualities.forEachIndexed { index, quality ->
+                            if (index > 0) Spacer(Modifier.width(7.dp))
+                            PlayerPanelButton(
+                                label = quality.name,
+                                selected = activeQuality == quality.name,
+                                modifier = Modifier
+                                    .then(if (activeQuality == quality.name) Modifier.focusRequester(selectedQualityFocusRequester) else Modifier)
+                                    .focusProperties {
+                                        up = selectedSpeedFocusRequester
+                                        down = closePanelFocusRequester
+                                    },
+                                onClick = {
+                                    if (quality.name != activeQuality) {
+                                        huangguoChoice = quality.name
+                                        huangguoSeriesId?.let { HuangguoPlaybackQuality.choose(it, quality.name) }
+                                        // Same episode, new address: keep the position and continue.
+                                        player.setMediaItem(playbackMediaItem(url, playbackId), player.currentPosition.coerceAtLeast(0L))
+                                        player.prepare()
+                                        player.play()
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
                 Spacer(Modifier.height(12.dp))
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     PlayerPanelButton(
                         label = "切换视频来源",
                         modifier = Modifier.focusRequester(closePanelFocusRequester)
-                            .focusProperties { up = selectedSpeedFocusRequester },
+                            .focusProperties { up = if (huangguoQualities.size > 1) selectedQualityFocusRequester else selectedSpeedFocusRequester },
                         onClick = { showSourceSearch = true }
                     )
                     Spacer(Modifier.width(10.dp))
                     PlayerPanelButton(
                         label = "回到详情页",
                         modifier = Modifier
-                            .focusProperties { up = selectedSpeedFocusRequester },
+                            .focusProperties { up = if (huangguoQualities.size > 1) selectedQualityFocusRequester else selectedSpeedFocusRequester },
                         onClick = onExit
                     )
                     Spacer(Modifier.weight(1f))
                     PlayerPanelButton(
                         label = "收起",
                         modifier = Modifier
-                            .focusProperties { up = selectedSpeedFocusRequester },
+                            .focusProperties { up = if (huangguoQualities.size > 1) selectedQualityFocusRequester else selectedSpeedFocusRequester },
                         onClick = { showEpisodePanel = false }
                     )
+                }
+            }
+        }
+        if (showSeasonPicker) {
+            Dialog(
+                onDismissRequest = { closeSeasonPicker() },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
+            ) {
+                Box(
+                    Modifier.fillMaxSize().background(Color.Black.copy(alpha = .46f)),
+                    contentAlignment = Alignment.BottomCenter
+                ) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(horizontal = 44.dp, vertical = 24.dp)
+                            .clip(RoundedCornerShape(16.dp)).background(Color(0xF20B1119))
+                            .border(1.dp, Color.White.copy(alpha = .16f), RoundedCornerShape(16.dp))
+                            .padding(horizontal = 24.dp, vertical = 18.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Text("选择季", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.weight(1f))
+                            PlayerPanelButton(
+                                label = "关闭",
+                                modifier = Modifier.focusRequester(seasonModalCloseFocusRequester),
+                                onClick = { closeSeasonPicker() }
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
+                        when {
+                            seasonPickerLoading -> Text("正在加载季列表…", color = ScreenMuted, fontSize = 13.sp)
+                            seasonLines.isNotEmpty() -> LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                itemsIndexed(seasonLines, key = { _, line -> line.seriesId ?: line.name }) { _, line ->
+                                    PlayerPanelButton(
+                                        label = line.name,
+                                        selected = line.seriesId == selectedSeasonId,
+                                        modifier = Modifier.widthIn(min = 104.dp)
+                                            .then(if (line.seriesId == selectedSeasonId) Modifier.focusRequester(seasonOptionFocusRequester) else Modifier),
+                                        onClick = { chooseSeason(line) }
+                                    )
+                                }
+                            }
+                            else -> Text(seasonPickerError ?: "暂无可选择的季", color = ScreenMuted, fontSize = 13.sp)
+                        }
+                    }
                 }
             }
         }

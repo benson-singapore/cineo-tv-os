@@ -117,6 +117,16 @@ internal fun normalizeHuangguoBaseUrl(raw: String): String? {
     return value
 }
 
+/**
+ * The video identity a 红果 season is recorded under: each season has its own seriesId,
+ * so its history and progress must not share the series card's id.
+ */
+internal fun huangguoSeasonVideo(video: RemoteVideo, line: PlaybackLine): RemoteVideo {
+    val seriesId = line.seriesId?.takeIf { it.isNotBlank() } ?: return video
+    if (video.sourceId != HUANGGUO_SOURCE_ID || video.remoteId == seriesId && video.id == "$HUANGGUO_SOURCE_ID:$seriesId") return video
+    return video.copy(id = "$HUANGGUO_SOURCE_ID:$seriesId", remoteId = seriesId)
+}
+
 /** Play addresses expire, so history and the player keep this stable reference instead. */
 internal fun huangguoEpisodeUrl(seriesId: String, videoId: String) = "$HUANGGUO_SCHEME://$seriesId/$videoId"
 
@@ -213,6 +223,40 @@ internal class HuangguoCursors {
     }
 }
 
+/** One playable resolution of an episode, as the service names it. */
+internal data class HuangguoQuality(val name: String, val url: String)
+
+/** Height in pixels of a name such as "720p". Anything else is unknown: its meaning is never guessed. */
+internal fun huangguoHeight(name: String): Int? =
+    Regex("""(\d{3,4})[pP]""").matchEntire(name.trim())?.groupValues?.get(1)?.toIntOrNull()
+
+/**
+ * Recognised resolutions, highest first. Unknown names follow; if nothing is recognised,
+ * the service's default comes first and the rest keep the service's order.
+ */
+internal fun orderHuangguoQualities(qualities: List<HuangguoQuality>, defaultName: String): List<HuangguoQuality> {
+    val (known, unknown) = qualities.partition { huangguoHeight(it.name) != null }
+    if (known.isEmpty()) return qualities.sortedByDescending { it.name == defaultName }
+    return known.sortedByDescending { huangguoHeight(it.name) } + unknown
+}
+
+/**
+ * The rendition to play for one episode. [choice] is the viewer's pick for the series, or null.
+ * 1. An exact name match wins.
+ * 2. A recognised pick that this episode lacks falls back to the closest lower resolution, else the closest higher one.
+ * 3. No usable pick: the highest recognised resolution, or the first (service default) when none is recognised.
+ */
+internal fun chooseHuangguoQuality(options: List<HuangguoQuality>, choice: String?): HuangguoQuality {
+    options.firstOrNull { it.name == choice }?.let { return it }
+    val wanted = choice?.let(::huangguoHeight)
+    val known = options.mapNotNull { option -> huangguoHeight(option.name)?.let { option to it } }
+    if (wanted != null && known.isNotEmpty()) {
+        known.filter { it.second <= wanted }.maxByOrNull { it.second }?.let { return it.first }
+        return known.minBy { it.second }.first
+    }
+    return known.maxByOrNull { it.second }?.first ?: options.first()
+}
+
 /**
  * Keys are encrypted with an Android Keystore key. A manually entered key never leaves this device.
  * The Hub-delivered configuration has its own slot and wins while its binding is active.
@@ -221,7 +265,8 @@ internal class HuangguoClient(context: Context) {
     private val appContext = context.applicationContext
     private val preferences = appContext.getSharedPreferences(HUANGGUO_PREFERENCES, Context.MODE_PRIVATE)
     private val credentials = DeviceCredentialStore(appContext)
-    private val playCache = ConcurrentHashMap<String, Triple<Long, HuangguoConfig, String>>()
+    // Every resolution of an episode, the service's default first, so the player can switch.
+    private val playCache = ConcurrentHashMap<String, Triple<Long, HuangguoConfig, List<HuangguoQuality>>>()
 
     fun config(): HuangguoConfig? = cloudConfig() ?: manualConfig()
 
@@ -352,22 +397,33 @@ internal class HuangguoClient(context: Context) {
     private fun episodesOf(config: HuangguoConfig, seriesId: String): List<PlaybackEpisode> =
         huangguoEpisodes(seriesId, JSONArray(get(config, "/api/v1/series/${encode(seriesId)}/episodes")))
 
-    /** Called on the player's loading thread. Returns the media URL and the headers it needs. */
-    fun resolvePlayback(url: String): Pair<String, Map<String, String>> {
+    /** All resolutions of an episode, the service's default first. Called off the main thread. */
+    fun qualities(url: String): List<HuangguoQuality> {
         val (seriesId, videoId) = huangguoEpisodeIds(url) ?: throw IOException("无法识别剧集地址")
         val config = config() ?: throw IOException("请先在配置中设置红果短剧")
         val now = System.currentTimeMillis()
-        val media = playCache[url]
-            ?.takeIf { now - it.first < PLAY_CACHE_MS && it.second == config }?.third ?: try {
+        playCache[url]?.takeIf { now - it.first < PLAY_CACHE_MS && it.second == config }?.let { return it.third }
+        val ordered = try {
             val info = JSONObject(get(config, "/api/v1/episodes/${encode(videoId)}/play" + query("seriesId" to seriesId)))
             val qualities = info.getJSONArray("qualities")
-            val all = (0 until qualities.length()).map { qualities.getJSONObject(it) }
-            val chosen = all.firstOrNull { it.optString("name") == info.optString("default") } ?: all.first()
-            URL(URL(config.baseUrl + "/"), chosen.getString("url")).toString()
-                .also { playCache[url] = Triple(now, config, it) }
+            val defaultName = info.optString("default")
+            (0 until qualities.length()).map { qualities.getJSONObject(it) }
+                .map { HuangguoQuality(it.optString("name"), URL(URL(config.baseUrl + "/"), it.getString("url")).toString()) }
+                .let { orderHuangguoQualities(it, defaultName) }
+                .also { check(it.isNotEmpty()) { "没有可用的清晰度" } }
         } catch (error: Exception) {
             throw IOException(error.message ?: "无法获取播放地址", error)
         }
+        playCache[url] = Triple(now, config, ordered)
+        return ordered
+    }
+
+    /** Called on the player's loading thread. Returns the media URL and the headers it needs. */
+    fun resolvePlayback(url: String, quality: String? = null): Pair<String, Map<String, String>> {
+        val config = config() ?: throw IOException("请先在配置中设置红果短剧")
+        val options = qualities(url)
+        // No pick, or one this episode cannot match, falls back to the rules in chooseHuangguoQuality.
+        val media = chooseHuangguoQuality(options, quality).url
         // Only the service's own media proxy needs the key; never send it elsewhere.
         val needsKey = media.startsWith("${config.baseUrl}/api/v1/media/")
         return media to if (needsKey) mapOf("X-API-Key" to config.apiKey) else emptyMap()
@@ -391,8 +447,8 @@ internal class HuangguoClient(context: Context) {
 
     private fun request(config: HuangguoConfig, path: String): Pair<Int, String> {
         val connection = URL(config.baseUrl + path).openConnection() as HttpURLConnection
-        connection.connectTimeout = 10_000
-        connection.readTimeout = 20_000
+        connection.connectTimeout = 15_000
+        connection.readTimeout = 45_000
         // Redirects could carry the key to another host.
         connection.instanceFollowRedirects = false
         connection.setRequestProperty("Accept", "application/json")

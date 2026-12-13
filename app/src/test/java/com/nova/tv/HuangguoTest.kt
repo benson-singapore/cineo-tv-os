@@ -5,6 +5,7 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HuangguoTest {
@@ -12,6 +13,75 @@ class HuangguoTest {
         assertEquals("https://example.com", normalizeHuangguoBaseUrl(" https://example.com/api/v1/ "))
         assertNull(normalizeHuangguoBaseUrl("example.com"))
         assertNull(normalizeHuangguoBaseUrl("https://example.com?key=1"))
+    }
+
+    private val ladder = listOf(
+        HuangguoQuality("480p", "u480"),
+        HuangguoQuality("1080p", "u1080"),
+        HuangguoQuality("720p", "u720")
+    )
+
+    @Test fun recognisedResolutionsAreOrderedHighestFirstWhateverTheDefault() {
+        assertEquals(listOf("1080p", "720p", "480p"), orderHuangguoQualities(ladder, "720p").map { it.name })
+        assertEquals(listOf("1080p", "720p", "480p"), orderHuangguoQualities(ladder, "missing").map { it.name })
+    }
+
+    @Test fun unknownLabelsFollowAndAreNeverRankedByGuess() {
+        val mixed = listOf(HuangguoQuality("HD", "uhd"), HuangguoQuality("720p", "u720"), HuangguoQuality("4K", "u4k"))
+        assertEquals(listOf("720p", "HD", "4K"), orderHuangguoQualities(mixed, "HD").map { it.name })
+        assertNull(huangguoHeight("4K"))
+        assertNull(huangguoHeight("720"))
+        assertEquals(720, huangguoHeight("720P"))
+    }
+
+    @Test fun noRecognisedLabelsKeepTheServiceDefaultFirst() {
+        // The player always receives the ordered list, so the service default is first.
+        val unknown = orderHuangguoQualities(listOf(HuangguoQuality("SD", "usd"), HuangguoQuality("HD", "uhd")), "HD")
+        assertEquals(listOf("HD", "SD"), unknown.map { it.name })
+        assertEquals("usd", chooseHuangguoQuality(unknown, "SD").url)
+        assertEquals("uhd", chooseHuangguoQuality(unknown, null).url)
+    }
+
+    @Test fun withoutAPickTheHighestAvailableIsPlayed() {
+        assertEquals("u1080", chooseHuangguoQuality(ladder, null).url)
+        assertEquals("u1080", chooseHuangguoQuality(ladder, "4K").url)
+    }
+
+    @Test fun anExactPickWins() {
+        assertEquals("u480", chooseHuangguoQuality(ladder, "480p").url)
+    }
+
+    @Test fun aMissingPickFallsBackToTheClosestLowerThenHigher() {
+        // 1440p is not offered: the closest lower one is 1080p.
+        assertEquals("u1080", chooseHuangguoQuality(ladder, "1440p").url)
+        // 360p is below every offer: the closest higher one, 480p.
+        assertEquals("u480", chooseHuangguoQuality(ladder, "360p").url)
+        // 720p pick on an episode that only has 480p and 1080p: 480p is the closest lower.
+        val sparse = listOf(HuangguoQuality("480p", "u480"), HuangguoQuality("1080p", "u1080"))
+        assertEquals("u480", chooseHuangguoQuality(sparse, "720p").url)
+        // 240p pick on an episode with 480p and 1080p only: nothing lower, so 480p.
+        assertEquals("u480", chooseHuangguoQuality(sparse, "240p").url)
+    }
+
+    @Test fun aPickThatCannotBeComparedFallsBackToTheHighest() {
+        assertEquals("u1080", chooseHuangguoQuality(ladder, "HD").url)
+    }
+
+    @Test fun picksAreKeptPerSeriesOnlyAndCanBeCleared() {
+        HuangguoPlaybackQuality.choose("series-a", "480p")
+        assertEquals("480p", HuangguoPlaybackQuality.preferred("series-a"))
+        assertNull(HuangguoPlaybackQuality.preferred("series-b"))
+        HuangguoPlaybackQuality.choose("series-a", null)
+        assertNull(HuangguoPlaybackQuality.preferred("series-a"))
+    }
+
+    @Test fun aSeriesPickCarriesAcrossEpisodesThatOfferIt() {
+        HuangguoPlaybackQuality.choose("series-c", "480p")
+        val episodeOne = ladder
+        val episodeTwo = listOf(HuangguoQuality("480p", "e2-480"), HuangguoQuality("1080p", "e2-1080"))
+        assertEquals("u480", chooseHuangguoQuality(episodeOne, HuangguoPlaybackQuality.preferred("series-c")).url)
+        assertEquals("e2-480", chooseHuangguoQuality(episodeTwo, HuangguoPlaybackQuality.preferred("series-c")).url)
+        HuangguoPlaybackQuality.choose("series-c", null)
     }
 
     @Test fun pageKeepsLargeIdsAndStopsWithoutMore() {
@@ -167,5 +237,36 @@ class HuangguoTest {
         val tabs = rankBoardsFrom(panel)
         assertEquals(listOf("排行榜·漫剧", "排行榜·真人剧", "排行榜·AI剧"), tabs.map { it.name })
         assertEquals(listOf("rank:comic:hot", "rank:real:hot2", "rank:ai:hot3"), tabs.map { it.id })
+    }
+
+    @Test fun seasonsOfOneSeriesWithTheSameTitleKeepSeparateHistory() {
+        fun season(id: String) = RemoteVideo(
+            id = "$HUANGGUO_SOURCE_ID:$id", sourceId = HUANGGUO_SOURCE_ID, sourceName = "红果短剧",
+            remoteId = id, title = "同名剧", category = "短剧", year = "", description = "",
+            posterUrl = "", rating = ""
+        )
+        val first = season("100")
+        val second = season("200")
+        assertFalse(sameHistoryVideo(first, second))
+        assertTrue(sameHistoryVideo(first, first.copy()))
+    }
+
+    @Test fun choosingAnotherSeasonRecordsProgressUnderThatSeason() {
+        val series = RemoteVideo(
+            id = "$HUANGGUO_SOURCE_ID:100", sourceId = HUANGGUO_SOURCE_ID, sourceName = "红果短剧",
+            remoteId = "100", title = "同名剧", category = "短剧", year = "", description = "",
+            posterUrl = "", rating = ""
+        )
+        val second = huangguoSeasonVideo(series, PlaybackLine("第二季", emptyList(), seriesId = "200"))
+        assertEquals("$HUANGGUO_SOURCE_ID:200", second.id)
+        assertEquals("200", second.remoteId)
+        assertEquals("同名剧", second.title)
+        // Playing back to the first season is recorded under that season again, not the second.
+        val back = huangguoSeasonVideo(second, PlaybackLine("第一季", emptyList(), seriesId = "100"))
+        assertEquals("$HUANGGUO_SOURCE_ID:100", back.id)
+        // Without a season id, the video is unchanged; so is any non-红果 video.
+        assertEquals(series, huangguoSeasonVideo(series, PlaybackLine("无季", emptyList())))
+        val plain = series.copy(id = "maccms:9", sourceId = "maccms", remoteId = "9")
+        assertEquals(plain, huangguoSeasonVideo(plain, PlaybackLine("线路", emptyList(), seriesId = "200")))
     }
 }

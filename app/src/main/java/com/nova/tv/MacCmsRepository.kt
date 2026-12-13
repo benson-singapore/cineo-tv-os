@@ -114,9 +114,11 @@ private data class SourceSearchReply(val videos: List<RemoteVideo>, val error: S
 /** Source IDs and episode URLs change when switching providers. */
 internal fun sameHistoryVideo(first: RemoteVideo, second: RemoteVideo): Boolean =
     first.id == second.id || (
-        first.title.filter { it.isLetterOrDigit() }.lowercase().let { title ->
-            title.isNotEmpty() && title == second.title.filter { it.isLetterOrDigit() }.lowercase()
-        } && first.year.trim() == second.year.trim()
+        // 红果 seasons share a title and have no year: each season is its own record.
+        first.sourceId != HUANGGUO_SOURCE_ID && second.sourceId != HUANGGUO_SOURCE_ID &&
+            first.title.filter { it.isLetterOrDigit() }.lowercase().let { title ->
+                title.isNotEmpty() && title == second.title.filter { it.isLetterOrDigit() }.lowercase()
+            } && first.year.trim() == second.year.trim()
     )
 
 internal fun matchingHistoryEpisode(record: WatchRecord, episodes: List<PlaybackEpisode>): PlaybackEpisode? {

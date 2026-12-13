@@ -609,7 +609,9 @@ private fun NovaHome(
                     hubSyncEngine = hubSyncEngine,
                     entryFocusRequester = detailEntryFocus,
                     initial = remoteDetail!!,
-                    onPlay = { video, line, episode, returnFocusRequester ->
+                    onPlay = { seriesVideo, line, episode, returnFocusRequester ->
+                        // A 红果 season is recorded under its own seriesId, not the series card's.
+                        val video = huangguoSeasonVideo(seriesVideo, line)
                         playbackReturnFocusRequester = returnFocusRequester
                         playbackVideo = video
                         playbackTitle = video.title
@@ -679,6 +681,15 @@ private fun NovaHome(
                 },
                 onSelectEpisode = { selectedEpisode ->
                     currentProgressKey = null
+                    playbackStartPositionMs = 0L
+                    playbackEpisode = selectedEpisode
+                },
+                onSelectSeasonEpisode = { selectedLine, selectedEpisode ->
+                    currentProgressKey = null
+                    // Progress from here on is saved under the chosen season, not the season played before.
+                    playbackVideo = playbackVideo?.let { huangguoSeasonVideo(it, selectedLine) }
+                    playbackLine = selectedLine.name
+                    playbackEpisodes = selectedLine.episodes
                     playbackStartPositionMs = 0L
                     playbackEpisode = selectedEpisode
                 },
