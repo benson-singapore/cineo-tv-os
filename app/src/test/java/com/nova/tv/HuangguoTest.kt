@@ -269,4 +269,54 @@ class HuangguoTest {
         val plain = series.copy(id = "maccms:9", sourceId = "maccms", remoteId = "9")
         assertEquals(plain, huangguoSeasonVideo(plain, PlaybackLine("线路", emptyList(), seriesId = "200")))
     }
+
+    @Test fun unusableEntriesAreSkippedAndOrderedHighestFirst() {
+        val info = JSONObject("""{"default":"720p","qualities":[{"name":"480p","url":"/m/480"},{"name":"","url":"/x"},{"name":"1080p","url":"/m/1080"},{"name":"720p"},{"name":"4K","url":"/m/4k"}]}""")
+        val parsed = parseHuangguoQualities(info, "https://example.com/api")
+        assertEquals(listOf("1080p", "480p", "4K"), parsed.map { it.name })
+        assertEquals("https://example.com/m/1080", parsed.first().url)
+    }
+
+    @Test fun noUsableEntryIsAnErrorNotAGuess() {
+        val none = JSONObject("""{"qualities":[{"name":"","url":"/x"},{"name":"720p"}]}""")
+        assertTrue(runCatching { parseHuangguoQualities(none, "https://example.com") }.isFailure)
+        assertTrue(runCatching { parseHuangguoQualities(JSONObject("{}"), "https://example.com") }.isFailure)
+    }
+
+    @Test fun repeatedNameKeepsOneButtonPreferringH264() {
+        // Reported: four entries all named 720p (different codecs/sources). One button per name, H.264 kept.
+        val info = JSONObject(
+            """{"default":"720p","qualities":[
+              {"name":"720p","codec":"h265","url":"/api/v1/cenc/a","height":720},
+              {"name":"720p","codec":"h264","url":"/api/v1/cenc/b","height":720},
+              {"name":"720p","codec":"h265","url":"/api/v1/cenc/c","height":720},
+              {"name":"360p","codec":"h264","url":"/api/v1/cenc/d","height":360}]}"""
+        )
+        val parsed = parseHuangguoQualities(info, "https://svc.example.com")
+        assertEquals(listOf("720p", "360p"), parsed.map { it.name })
+        assertEquals("https://svc.example.com/api/v1/cenc/b", parsed.first().url)
+    }
+
+    @Test fun repeatedNameWithoutH264KeepsTheFirstEntry() {
+        val info = JSONObject(
+            """{"default":"720p","qualities":[
+              {"name":"720p","codec":"hevc","url":"/api/v1/cenc/a"},
+              {"name":"720p","codec":"av1","url":"/api/v1/cenc/b"}]}"""
+        )
+        val parsed = parseHuangguoQualities(info, "https://svc.example.com")
+        assertEquals(listOf("https://svc.example.com/api/v1/cenc/a"), parsed.map { it.url })
+    }
+
+    @Test fun episodeSwitchKeepsTheSeriesPickAndFallsBackPerEpisode() {
+        HuangguoPlaybackQuality.choose("series-switch", "480p")
+        try {
+            val nextEpisode = listOf(HuangguoQuality("480p", "n480"), HuangguoQuality("1080p", "n1080"))
+            assertEquals("n480", chooseHuangguoQuality(nextEpisode, HuangguoPlaybackQuality.preferred("series-switch")).url)
+            // An episode that lacks the pick falls back to the closest resolution, as before.
+            val sparse = listOf(HuangguoQuality("1080p", "s1080"))
+            assertEquals("s1080", chooseHuangguoQuality(sparse, HuangguoPlaybackQuality.preferred("series-switch")).url)
+        } finally {
+            HuangguoPlaybackQuality.choose("series-switch", null)
+        }
+    }
 }

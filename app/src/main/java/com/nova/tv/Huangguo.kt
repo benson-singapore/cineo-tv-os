@@ -224,7 +224,32 @@ internal class HuangguoCursors {
 }
 
 /** One playable resolution of an episode, as the service names it. */
-internal data class HuangguoQuality(val name: String, val url: String)
+internal data class HuangguoQuality(val name: String, val url: String, val codec: String = "")
+
+/**
+ * Playable resolutions from a play response, in display order. An entry without a usable name or address is
+ * skipped instead of failing the whole episode. A response with no usable entry is an error: nothing is invented.
+ */
+internal fun parseHuangguoQualities(info: JSONObject, baseUrl: String): List<HuangguoQuality> {
+    val array = info.optJSONArray("qualities") ?: throw IOException("播放信息缺少清晰度列表")
+    val parsed = (0 until array.length()).mapNotNull { index ->
+        val item = array.optJSONObject(index) ?: return@mapNotNull null
+        val name = item.optString("name").trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val path = item.optString("url").trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+        val absolute = runCatching { URL(URL("$baseUrl/"), path).toString() }.getOrNull() ?: return@mapNotNull null
+        HuangguoQuality(name, absolute, item.optString("codec").trim())
+    }
+    if (parsed.isEmpty()) throw IOException("没有可用的清晰度")
+    return orderHuangguoQualities(onePerName(parsed), info.optString("default"))
+}
+
+/**
+ * One entry per resolution name. The service can list the same name more than once (for example the same height in
+ * two codecs); the name is what the panel and the viewer's pick identify by, so duplicates would look like several
+ * identical buttons. The H.264 entry is kept when there is one, else the first. Order follows the first occurrence.
+ */
+internal fun onePerName(qualities: List<HuangguoQuality>): List<HuangguoQuality> =
+    qualities.groupBy { it.name }.values.map { same -> same.firstOrNull { it.codec.contains("264") } ?: same.first() }
 
 /** Height in pixels of a name such as "720p". Anything else is unknown: its meaning is never guessed. */
 internal fun huangguoHeight(name: String): Int? =
@@ -405,12 +430,7 @@ internal class HuangguoClient(context: Context) {
         playCache[url]?.takeIf { now - it.first < PLAY_CACHE_MS && it.second == config }?.let { return it.third }
         val ordered = try {
             val info = JSONObject(get(config, "/api/v1/episodes/${encode(videoId)}/play" + query("seriesId" to seriesId)))
-            val qualities = info.getJSONArray("qualities")
-            val defaultName = info.optString("default")
-            (0 until qualities.length()).map { qualities.getJSONObject(it) }
-                .map { HuangguoQuality(it.optString("name"), URL(URL(config.baseUrl + "/"), it.getString("url")).toString()) }
-                .let { orderHuangguoQualities(it, defaultName) }
-                .also { check(it.isNotEmpty()) { "没有可用的清晰度" } }
+            parseHuangguoQualities(info, config.baseUrl)
         } catch (error: Exception) {
             throw IOException(error.message ?: "无法获取播放地址", error)
         }
