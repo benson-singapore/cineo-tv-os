@@ -286,10 +286,19 @@ private fun NovaHome(
     fun loadPlaybackEpisodes(video: RemoteVideo, lineName: String, currentEpisode: PlaybackEpisode) {
         playbackScope.launch {
             val fullEpisodeList = try {
-                videoRepository.detail(video).lines.firstOrNull { it.name == lineName }
-                    ?.let { videoRepository.fillLine(video, it).episodes }.orEmpty()
+                val savedSeason = savedSeasonLine(video, lineName)
+                if (savedSeason != null) {
+                    // 红果 season records load their own season directly; the series detail uses other line names.
+                    videoRepository.fillLine(video, savedSeason).episodes
+                } else {
+                    videoRepository.detail(video).lines.firstOrNull { it.name == lineName }
+                        ?.let { videoRepository.fillLine(video, it).episodes }.orEmpty()
+                }
             } catch (_: Exception) {
                 emptyList()
+            }
+            if (fullEpisodeList.isEmpty()) {
+                android.widget.Toast.makeText(context, "剧集列表加载失败，目前只能播放这一集", android.widget.Toast.LENGTH_SHORT).show()
             }
             if (playbackVideo?.id == video.id && playbackLine == lineName && playbackEpisode?.url == currentEpisode.url && fullEpisodeList.isNotEmpty()) {
                 playbackEpisodes = fullEpisodeList
@@ -309,7 +318,7 @@ private fun NovaHome(
             playbackLine = record.lineName
             playbackEpisodes = episodes
             playbackEpisode = episode
-            playbackStartPositionMs = if (resetCompleted && record.isComplete) 0L else record.positionMs
+            playbackStartPositionMs = if (resetCompleted) resumeStartPositionMs(record) else record.positionMs
         }
         if (record.episode.url.isNotBlank()) {
             start(record.episode, listOf(record.episode))

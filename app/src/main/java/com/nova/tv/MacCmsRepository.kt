@@ -94,8 +94,18 @@ data class WatchRecord(
     val updatedAt: Long
 ) {
     val progress: Float get() = if (durationMs <= 0) 0f else (positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
-    val isComplete: Boolean get() = durationMs > 0 && positionMs >= durationMs - 45_000
+    val isComplete: Boolean get() = isWatchRecordComplete(positionMs, durationMs)
 }
+/** Keep the completion window proportional for short episodes, capped at 45 seconds for long videos. */
+internal fun isWatchRecordComplete(positionMs: Long, durationMs: Long): Boolean {
+    if (durationMs <= 0 || positionMs < 0) return false
+    val completionWindowMs = minOf(45_000L, durationMs / 20)
+    return positionMs >= durationMs - completionWindowMs
+}
+/** Home hero action for the latest record. A record marked finished still resumes its saved episode. */
+internal fun homeHeroPrimaryLabel(latest: WatchRecord?): String = if (latest == null) "查看详情" else "继续播放"
+/** Start position when resuming the saved episode. A finished record restarts that episode from 0, not at its end. */
+internal fun resumeStartPositionMs(record: WatchRecord): Long = if (record.isComplete) 0L else record.positionMs
 /** Resolve a synced record only with the exact source, film, unique line and
  * persisted raw line index. No stream URL is transferred by the Hub. */
 internal fun resolveSyncedEpisode(record: WatchRecord, detail: RemoteVideoDetail): Pair<PlaybackLine, PlaybackEpisode>? {

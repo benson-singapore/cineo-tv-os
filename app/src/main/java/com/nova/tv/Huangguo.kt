@@ -127,6 +127,15 @@ internal fun huangguoSeasonVideo(video: RemoteVideo, line: PlaybackLine): Remote
     return video.copy(id = "$HUANGGUO_SOURCE_ID:$seriesId", remoteId = seriesId)
 }
 
+/**
+ * A 红果 season record keeps its season id as remoteId. Loading that season directly finds its
+ * full episode list; asking the series detail for the line name does not (names differ).
+ */
+internal fun savedSeasonLine(video: RemoteVideo, lineName: String): PlaybackLine? {
+    if (video.sourceId != HUANGGUO_SOURCE_ID || video.remoteId.isBlank()) return null
+    return PlaybackLine(lineName, emptyList(), video.remoteId)
+}
+
 /** Play addresses expire, so history and the player keep this stable reference instead. */
 internal fun huangguoEpisodeUrl(seriesId: String, videoId: String) = "$HUANGGUO_SCHEME://$seriesId/$videoId"
 

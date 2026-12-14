@@ -752,11 +752,7 @@ fun VideoHomeScreen(
                         entryFocusRequester = entryFocusRequester,
                         menuFocusRequester = menuFocusRequester,
                         eyebrow = if (latest != null) "最近观看" else "",
-                        primaryLabel = when {
-                            latest == null -> "查看详情"
-                            latest.isComplete -> "重新播放"
-                            else -> "继续观看"
-                        },
+                        primaryLabel = homeHeroPrimaryLabel(latest),
                         onHeroActionFocus = {
                             val needsScrollToTop = listState.firstVisibleItemIndex != 0 ||
                                 listState.firstVisibleItemScrollOffset != 0
@@ -2538,11 +2534,14 @@ internal fun RemoteVideoDetailScreen(
         }
     }
     val episodeRowState = rememberLazyListState()
-    val rememberedEpisodeIndex = (seasonRecord ?: watchRecord)?.let { record ->
+    // Position of the last watched episode in the chosen line, or null when this line has no matching record.
+    val watchedEpisodeIndex: Int? = (seasonRecord ?: watchRecord)?.let { record ->
         selectedLine?.episodes?.let { episodes ->
             matchingHistoryEpisode(record, episodes)?.let { remembered -> episodes.indexOf(remembered) }
         }
-    }?.coerceAtLeast(0) ?: 0
+    }?.takeIf { it >= 0 }
+    val rememberedEpisodeIndex = watchedEpisodeIndex ?: 0
+    val watchedEpisodeUrl: String? = watchedEpisodeIndex?.let { selectedLine?.episodes?.getOrNull(it)?.url }
     var episodeEntryIndex by remember(initial.id) { mutableIntStateOf(0) }
     LaunchedEffect(initial.id, selectedLine, rememberedEpisodeIndex) {
         episodeEntryIndex = rememberedEpisodeIndex
@@ -2718,7 +2717,21 @@ internal fun RemoteVideoDetailScreen(
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                         Text("剧集", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
                         Spacer(Modifier.width(14.dp))
-                        Text(if (seasonLoading) "加载中…" else "${selectedLine?.episodes?.size ?: 0} 集", color = ScreenMuted, fontSize = 13.sp)
+                        val episodeCount = selectedLine?.episodes?.size ?: 0
+                        val watchedLabel = watchedEpisodeIndex?.let { index ->
+                            selectedLine?.episodes?.getOrNull(index)?.let { episode ->
+                                "已看到第 ${episodeNumber(episode.title) ?: (index + 1)} 集 · 共 $episodeCount 集"
+                            }
+                        }
+                        Text(
+                            when {
+                                seasonLoading -> "加载中…"
+                                watchedLabel != null -> watchedLabel
+                                else -> "$episodeCount 集"
+                            },
+                            color = if (watchedLabel != null) AccentGold else ScreenMuted,
+                            fontSize = 13.sp
+                        )
                         Spacer(Modifier.weight(1f))
                         if ((selectedLine?.episodes?.size ?: 0) > 0) {
                             TvActionButton(
@@ -2755,6 +2768,7 @@ internal fun RemoteVideoDetailScreen(
                                         ?: tmdbSeason?.posterUrl?.takeIf(String::isNotBlank)
                                         ?: tmdbDetails?.posterUrl?.takeIf(String::isNotBlank)
                                         ?: video.posterUrl,
+                                    watched = episode.url == watchedEpisodeUrl,
                                     modifier = Modifier.width(224.dp)
                                         .onFocusChanged { if (it.isFocused) episodeEntryIndex = index }
                                         .focusRequester(episodeFocusRequester).then(
@@ -2834,6 +2848,7 @@ internal fun RemoteVideoDetailScreen(
                                     ?: tmdbSeason?.posterUrl?.takeIf(String::isNotBlank)
                                     ?: tmdbDetails?.posterUrl?.takeIf(String::isNotBlank)
                                     ?: video.posterUrl,
+                                watched = episode.url == watchedEpisodeUrl,
                                 modifier = Modifier.fillMaxWidth().focusRequester(remember(episode.url) { FocusRequester() }).then(
                                     if (index == 0) Modifier.focusRequester(firstAllEpisodeFocusRequester) else Modifier
                                 ),
@@ -2858,6 +2873,7 @@ private fun EpisodeArtworkCard(
     number: Int,
     title: String,
     imageUrl: String,
+    watched: Boolean = false,
     modifier: Modifier = Modifier.width(224.dp),
     onClick: () -> Unit
 ) {
@@ -2868,8 +2884,15 @@ private fun EpisodeArtworkCard(
             .clip(shape)
             .background(if (focused) Color(0xFF263547) else Color(0xFF151D28))
             .border(
-                width = if (focused) 3.dp else 1.dp,
-                color = if (focused) AccentGold else Color.White.copy(alpha = .08f),
+                width = when {
+                    focused -> 3.dp
+                    watched -> 2.dp
+                    else -> 1.dp
+                },
+                color = when {
+                    focused || watched -> AccentGold
+                    else -> Color.White.copy(alpha = .08f)
+                },
                 shape = shape
             )
             .clickable(onClick = onClick).focusable()
@@ -2885,6 +2908,17 @@ private fun EpisodeArtworkCard(
                 color = Color.White,
                 fontSize = 10.sp
             )
+            if (watched && !focused) {
+                Text(
+                    "已看到",
+                    Modifier.align(Alignment.TopEnd).padding(7.dp)
+                        .clip(RoundedCornerShape(4.dp)).background(AccentGold)
+                        .padding(horizontal = 7.dp, vertical = 4.dp),
+                    color = Color(0xFF172026),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
             if (focused) {
                 Text(
                     "正在选择",
