@@ -4081,7 +4081,7 @@ private suspend fun loadArtwork(url: String, tmdbRepository: TmdbMetadataReposit
                         tmdbArtworkBytes(candidate, tmdbRepository) ?: return@candidateResult null
                     } else downloadArtwork(candidate)
                     BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                        ?: if (OrbitArtworkDecoder.supports(candidate)) {
+                        ?: if (OrbitArtworkDecoder.canDecrypt(candidate)) {
                             val plain = OrbitArtworkDecoder.decrypt(bytes)
                             BitmapFactory.decodeByteArray(plain, 0, plain.size)
                         } else null

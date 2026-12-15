@@ -14,12 +14,23 @@ internal object OrbitArtworkDecoder {
         "pic.adjykj.com", "new.adjykj.com", "image.adjykj.com", "pic.aluxvl.cn", "aihuangdou.com", "huangguoai.com"
     )
     private val hosts = legacyWebpHosts + currentWebpHosts + setOf(
-        "pic.qnlycc.cn", "new2.drleao.cn", "new2.adjykj.com"
+        "pic.qnlycc.cn", "new2.drleao.cn", "new2.adjykj.com",
+        // 91短剧 covers: AES-encrypted JPEG blocks, verified to decrypt to JPEG on 2026-12-15.
+        "pic.hfdqcn.cn"
     )
 
     fun supports(url: String): Boolean = runCatching {
         val uri = URI(url)
         uri.scheme in setOf("http", "https") && uri.host?.lowercase() in hosts && uri.userInfo == null
+    }.getOrDefault(false)
+
+    /**
+     * Decryption is only attempted after a plain decode fails, so a host list is not needed to
+     * decide whether an image is encrypted. CDN hostnames rotate; the bytes must still decode to a bitmap.
+     */
+    fun canDecrypt(url: String): Boolean = runCatching {
+        val uri = URI(url)
+        uri.scheme == "https" && !uri.host.isNullOrBlank() && uri.userInfo == null
     }.getOrDefault(false)
 
     fun webpFallbacks(url: String): List<String> = runCatching {

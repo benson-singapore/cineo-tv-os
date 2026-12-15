@@ -44,6 +44,22 @@ class OrbitArtworkDecoderTest {
         )
     }
 
+    @Test fun ninetyOneDramaCoversAreDecryptedFromTheirCdn() {
+        val cover = "https://pic.hfdqcn.cn/yp225/upload-images/02b/up/2026-12-15/a.jpg?auth_key=example"
+        assertTrue(OrbitArtworkDecoder.supports(cover))
+        assertTrue(OrbitArtworkDecoder.webpFallbacks(cover).isEmpty())
+        assertFalse(OrbitArtworkDecoder.supports("https://pic.hfdqcn.cn.example.org/a.jpg"))
+    }
+
+    @Test fun decryptionIsAttemptedForAnyHttpsHostButNotWebpMirrors() {
+        assertTrue(OrbitArtworkDecoder.canDecrypt("https://pic-rotated-2027.example.net/a/b.jpg?auth_key=x"))
+        assertFalse(OrbitArtworkDecoder.canDecrypt("http://pic.example.net/a.jpg"))
+        assertFalse(OrbitArtworkDecoder.canDecrypt("https://user@pic.example.net/a.jpg"))
+        assertFalse(OrbitArtworkDecoder.canDecrypt("file:///a.jpg"))
+        // Webp mirrors remain host-specific; only the decrypt gate was widened.
+        assertTrue(OrbitArtworkDecoder.webpFallbacks("https://example.org/a.jpeg").isEmpty())
+    }
+
     @Test fun oldHuangtaoUploadStillUsesLegacyWebpMirror() {
         assertEquals(
             listOf("https://new2.drleao.cn/upload/cover.jpg.webp"),
