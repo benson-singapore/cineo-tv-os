@@ -1926,7 +1926,7 @@ private fun HubSyncPage(
     val scope = rememberCoroutineScope()
     val credentials = engine.credentials
     var bound by remember { mutableStateOf(engine.bindingReady()) }
-    var hubAddress by remember { mutableStateOf(credentials.hubUrl.orEmpty()) }
+    var hubAddress by remember { mutableStateOf(credentials.hubUrl?.takeIf { it.isNotBlank() } ?: DEFAULT_HUB_URL) }
     var pin by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<SyncStatus?>(null) }

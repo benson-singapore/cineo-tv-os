@@ -22,6 +22,8 @@ internal object TmdbAccessGate {
     fun notifyChanged() = synchronized(lock) { changes.value++ }
 }
 
+internal const val DEFAULT_HUB_URL = "https://cineo-hub.benson.in.net"
+
 internal data class HubHttpReply(val status: Int, val envelope: HubEnvelopeResult, val retryAfterSeconds: Long?)
 
 internal class DeviceCredentialStore(context: Context) {
