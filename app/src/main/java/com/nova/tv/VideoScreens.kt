@@ -2688,6 +2688,17 @@ internal fun RemoteVideoDetailScreen(
                 if (lines.isEmpty() && !loading && error == null) Text("站点未提供可播放的选集", color = ScreenMuted, fontSize = 13.sp)
             }
         }
+        // Reserve the season and episode area while details load, so the page can scroll now
+        // instead of waiting for every season request to finish.
+        if (loading && lines.isEmpty() && error == null) {
+            item {
+                Column(Modifier.fillMaxWidth().height(320.dp).padding(start = 108.dp, end = 40.dp)) {
+                    Text("播放来源", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.SemiBold)
+                    Spacer(Modifier.height(12.dp))
+                    Text("正在加载季和剧集…", color = ScreenMuted, fontSize = 13.sp)
+                }
+            }
+        }
         if (lines.isNotEmpty()) {
             item {
                 Column(Modifier.fillMaxWidth().padding(start = 108.dp, end = 40.dp)) {
