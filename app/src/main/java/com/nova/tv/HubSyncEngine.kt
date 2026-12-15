@@ -134,6 +134,8 @@ internal class HubSyncEngine(
                     SyncStatus("已推送", "待推送记录已发送")
                 } catch (_: UnresolvedWatchOutbox) {
                     SyncStatus("推送受阻", "旧观看记录的剧集身份不明确，待同步记录已保留")
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (failure: HubApiException) {
                     when (val reason = failure.failure) {
                         HubFailure.DeviceRevoked -> {
@@ -151,9 +153,9 @@ internal class HubSyncEngine(
                             SyncStatus("推送失败", "Hub 暂不可用，本地更改仍保留")
                         }
                     }
-                } catch (_: Exception) {
+                } catch (failure: Exception) {
                     failureCount++
-                    SyncStatus("推送失败", "Hub 暂不可用，本地更改仍保留")
+                    SyncStatus("推送失败", "${syncFailureMessage(failure)}；本地更改仍保留")
                 }
             } }
         } finally {
@@ -204,6 +206,8 @@ internal class HubSyncEngine(
                     } catch (failure: HubApiException) {
                         if (failure.failure == HubFailure.DeviceRevoked) throw failure
                         "红果短剧记录恢复失败，下次拉取重试"
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
                     } catch (_: Exception) {
                         "红果短剧记录恢复失败，下次拉取重试"
                     }
@@ -216,14 +220,19 @@ internal class HubSyncEngine(
                         credentials.markSuccess(System.currentTimeMillis())
                         SyncStatus("已拉取", "云端数据、设置及 Orbit 插件已更新")
                     }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
                 } catch (failure: HubApiException) {
                     if (failure.failure == HubFailure.DeviceRevoked) credentials.markRevoked()
                     val message = (failure.failure as? HubFailure.Api)?.let(::userMessage) ?: "云端拉取失败"
                     credentials.markFailure(message)
                     SyncStatus("拉取失败", message)
-                } catch (_: Exception) {
-                    credentials.markFailure("Hub 暂不可用")
-                    SyncStatus("拉取失败", "Hub 暂不可用，请稍后手动重试")
+                } catch (failure: Exception) {
+                    // Developer diagnostics: exception class and code location only, never the message (may hold URLs).
+                    android.util.Log.e("HubSync", "pull failed: ${failure.javaClass.name} at ${failure.stackTrace.take(6).joinToString(" <- ")}")
+                    val message = syncFailureMessage(failure)
+                    credentials.markFailure(message)
+                    SyncStatus("拉取失败", message)
                 }
             } }
         } finally {
@@ -258,6 +267,8 @@ internal class HubSyncEngine(
                     if (batch.isEmpty()) return@withContext SyncStatus("推送失败", "单条记录超过 1 MB 请求限制")
                     val reply = try {
                         api.push(batch, trigger).also(::requireSuccess)
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
                     } catch (failure: Exception) {
                         failed = pending - sent - ignored
                         failureCount++
@@ -269,7 +280,7 @@ internal class HubSyncEngine(
                         val message = when (hubFailure) {
                             HubFailure.DeviceRevoked -> "设备已解绑，请重新绑定"
                             is HubFailure.Api -> userMessage(hubFailure)
-                            else -> failure.message?.take(120) ?: "Hub 暂不可用"
+                            else -> syncFailureMessage(failure)
                         }
                         return@withContext SyncStatus("推送失败", "成功 $sent 条；被忽略 $ignored 条；失败 $failed 条：$message")
                     }
@@ -285,8 +296,10 @@ internal class HubSyncEngine(
                 }
                 fullPushCompletion(sent, ignored, failed, skippedHistory)
             } }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (failure: Exception) {
-            SyncStatus("推送失败", failure.message?.take(160) ?: "推送全部失败")
+            SyncStatus("推送失败", syncFailureMessage(failure))
         } finally {
             isSyncing.set(false)
             if (pendingPush.get() || pendingFullPush.get() || pendingPull.get() || !pendingSinglePushes.isEmpty()) requestPendingPush()
@@ -437,6 +450,8 @@ internal class HubSyncEngine(
                 if (item.entity != "progress") scheduleRetry(retryAfter, item, requestedBinding)
             }
             false
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             failureCount++
             if (item.entity != "progress") scheduleRetry(null, item, requestedBinding)
@@ -559,17 +574,21 @@ internal class HubSyncEngine(
             var cursor = 0L
             var snapshotSeq: Long? = null
             var snapshotGeneration: Long? = null
+            // Page 1 may create a new generation on the Hub (known=0 bumps it). Later pages must send
+            // that generation back, otherwise the Hub bumps again and the snapshot baseline changes.
+            var requestGeneration = knownGeneration
             val snapshotBuffer = WatchSnapshotBuffer()
             try {
                 while (true) {
-                    val reply = fetchPage(knownGeneration, cursor, 500, trigger)
+                    val reply = fetchPage(requestGeneration, cursor, 500, trigger)
                     requireSuccess(reply)
                     val data = reply.envelope.data ?: JSONObject()
                     val pageSnapshot = data.optLong("snapshot_seq", data.optLong("next_seq", cursor))
-                    val pageGeneration = data.optLong("generation", knownGeneration + 1)
+                    val pageGeneration = data.optLong("generation", requestGeneration + 1)
                     if (snapshotSeq == null) {
                         snapshotSeq = pageSnapshot
                         snapshotGeneration = pageGeneration
+                        requestGeneration = pageGeneration
                     } else {
                         require(snapshotSeq == pageSnapshot && snapshotGeneration == pageGeneration) {
                             "snapshot baseline changed during pagination"
@@ -623,14 +642,7 @@ internal class HubSyncEngine(
         if (!reply.envelope.successful) throw HubApiException(reply.envelope.failure ?: HubFailure.Api(reply.status, "同步失败"))
     }
 
-    private fun userMessage(failure: HubFailure.Api): String = when (failure.code) {
-        40001 -> "PIN 无效或已过期"
-        42901 -> "操作过于频繁，请 ${retryMinutes(failure.retryAfterSeconds ?: 60)} 分钟后重试"
-        42902 -> "同步配额已满"
-        401, 40100 -> "设备凭证无效，请重新绑定"
-        40301 -> "设备已解绑，请重新绑定"
-        else -> failure.message.takeIf(String::isNotBlank)?.take(180) ?: "同步请求失败"
-    }
+    private fun userMessage(failure: HubFailure.Api): String = hubApiFailureMessage(failure)
 
     fun nextRetryDelayMillis(retryAfterSeconds: Long? = null): Long = retryDelayMillis(
         failureCount.coerceAtLeast(1), retryAfterSeconds,

@@ -6,6 +6,24 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class HubSyncPolicyTest {
+    @Test fun transportFailuresKeepTheirCauseVisibleWithoutLeakingExceptionDetails() {
+        assertEquals("无法解析 Hub 域名，请检查地址或网络", syncFailureMessage(java.net.UnknownHostException("secret.example")))
+        assertEquals("无法连接 Hub 服务，请检查网络", syncFailureMessage(java.net.ConnectException("secret")))
+        assertEquals("Hub 响应超时，请稍后重试", syncFailureMessage(java.net.SocketTimeoutException("secret")))
+        assertEquals("Hub HTTPS 安全连接失败，请检查设备时间或证书", syncFailureMessage(javax.net.ssl.SSLException("secret")))
+        assertEquals("同步数据异常（IllegalArgumentException），请重试", syncFailureMessage(IllegalArgumentException("https://secret.example/?token=secret")))
+        assertEquals("同步分页游标异常，请重试", syncFailureMessage(IllegalArgumentException("snapshot page did not advance its cursor")))
+        assertEquals("同步分页游标异常，请重试", syncFailureMessage(IllegalArgumentException("records cursor did not advance")))
+        assertEquals("Hub 地址需以 https:// 开头", syncFailureMessage(IllegalArgumentException("Hub 地址需以 http:// 或 https:// 开头")))
+        assertEquals("同步状态异常，请重新尝试", syncFailureMessage(IllegalStateException("secret.example/token=secret")))
+    }
+
+    @Test fun unauthenticatedHubResponseMapsToRebindGuidance() {
+        val parsed = parseHubEnvelope("""{"code":40100,"message":"未登录或凭证无效","data":null}""", 401)
+        val failure = parsed.failure as HubFailure.Api
+        assertEquals("设备凭证无效，请重新绑定", hubApiFailureMessage(failure))
+    }
+
     @Test
     fun fakeTransportPushAndPullActionsStayIndependentAndCarryTriggers() = kotlinx.coroutines.runBlocking {
         val calls = mutableListOf<Pair<String, SyncTrigger>>()

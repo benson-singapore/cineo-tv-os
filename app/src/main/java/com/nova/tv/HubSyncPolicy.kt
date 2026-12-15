@@ -243,6 +243,39 @@ internal data class HubEnvelopeResult(
     val failure: HubFailure?
 )
 
+/** Keep failures actionable on the TV without exposing exception text, which can contain URLs. */
+internal fun syncFailureMessage(failure: Exception): String = when (failure) {
+    is java.net.UnknownHostException -> "无法解析 Hub 域名，请检查地址或网络"
+    is java.net.ConnectException -> "无法连接 Hub 服务，请检查网络"
+    is java.net.SocketTimeoutException -> "Hub 响应超时，请稍后重试"
+    is javax.net.ssl.SSLException -> "Hub HTTPS 安全连接失败，请检查设备时间或证书"
+    is java.io.IOException -> "Hub 网络请求失败，请稍后重试"
+    is IllegalArgumentException -> when (failure.message) {
+        "Hub 地址需以 http:// 或 https:// 开头" -> "Hub 地址需以 https:// 开头"
+        "snapshot page did not advance its cursor", "records cursor did not advance",
+        "snapshot cursor did not advance" -> "同步分页游标异常，请重试"
+        // Never echo the message: it may contain values from the Hub.
+        else -> "同步数据异常（IllegalArgumentException），请重试"
+    }
+    is IllegalStateException -> when (failure.message) {
+        "绑定已变更" -> "绑定已变更，请重新尝试同步"
+        "绑定已变更，忽略旧请求结果" -> "绑定已变更，已忽略旧请求结果"
+        "绑定状态不一致，请重新绑定；旧数据已保留" -> failure.message!!
+        "Hub 地址未设置" -> "请先设置 Hub 地址"
+        else -> "同步状态异常，请重新尝试"
+    }
+    else -> "同步失败（${failure.javaClass.simpleName}）"
+}
+
+internal fun hubApiFailureMessage(failure: HubFailure.Api): String = when (failure.code) {
+    40001 -> "PIN 无效或已过期"
+    42901 -> "操作过于频繁，请 ${retryMinutes(failure.retryAfterSeconds ?: 60)} 分钟后重试"
+    42902 -> "同步配额已满"
+    401, 40100 -> "设备凭证无效，请重新绑定"
+    40301 -> "设备已解绑，请重新绑定"
+    else -> failure.message.takeIf(String::isNotBlank)?.take(180) ?: "同步请求失败"
+}
+
 internal fun createRebuildRequest(knownGeneration: Long, cursor: Long = 0L, limit: Int = 500): JSONObject {
     require(cursor >= 0L) { "cursor must be non-negative" }
     require(limit in 1..500) { "limit must be between 1 and 500" }
