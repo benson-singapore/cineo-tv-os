@@ -1757,15 +1757,15 @@ internal fun AppVersionPage(
             Text(when { checking -> "正在检查更新…"; failed -> "检查更新失败，请检查网络后重新打开应用"; update != null -> "发现新版本 ${update.version}"; else -> "当前已是最新版本" }, color = AccentGold, fontSize = 14.sp)
             Spacer(Modifier.height(8.dp))
             if (update != null) {
-                Text("前往发布页面下载安装新版本", color = ScreenMuted, fontSize = 13.sp)
+                Text("浏览器将下载正式 APK，下载后打开文件完成安装", color = ScreenMuted, fontSize = 13.sp)
                 Spacer(Modifier.height(10.dp))
-                Text("打开下载页面", modifier = Modifier.onFocusChanged { downloadFocused = it.isFocused }
+                Text("下载正式 APK", modifier = Modifier.onFocusChanged { downloadFocused = it.isFocused }
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (downloadFocused) Color.White else Color(0xFF26313D))
                     .clickable {
                     openFailed = runCatching { if (openUrl != null) openUrl(update.url) else context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(update.url))) }.isFailure
                 }.padding(horizontal = 16.dp, vertical = 10.dp), color = if (downloadFocused) Color(0xFF172026) else AccentGold, fontSize = 14.sp)
-                if (openFailed) Text("无法打开下载页面，请使用浏览器访问 GitHub 发布页", color = ScreenMuted, fontSize = 13.sp)
+                if (openFailed) Text("无法打开 APK 下载链接，请稍后重试", color = ScreenMuted, fontSize = 13.sp)
             }
         }
     }

@@ -8,6 +8,13 @@ import java.net.URL
 
 internal data class ReleaseUpdate(val version: String, val url: String)
 internal var releaseEndpoint = "https://api.github.com/repos/benson-singapore/cineo-tv-os/releases/latest"
+private const val releaseDownloadBase = "https://github.com/benson-singapore/cineo-tv-os/releases/download"
+
+internal fun releaseApkDownloadUrl(tag: String): String? {
+    val match = Regex("^[vV]?(\\d+\\.\\d+\\.\\d+)$").matchEntire(tag.trim()) ?: return null
+    val canonicalTag = "v${match.groupValues[1]}"
+    return "$releaseDownloadBase/$canonicalTag/CineoTV-$canonicalTag.apk"
+}
 
 internal fun isNewerRelease(tag: String, current: String): Boolean {
     fun parts(value: String): List<Int>? {
@@ -31,7 +38,9 @@ internal suspend fun checkRelease(current: String): ReleaseUpdate? = withContext
         val tag = release.getString("tag_name")
         require(Regex("^[vV]?\\d+\\.\\d+\\.\\d+$").matches(tag.trim()))
         require(Regex("^[vV]?\\d+\\.\\d+\\.\\d+$").matches(current.trim()))
-        if (isNewerRelease(tag, current)) ReleaseUpdate(tag, "https://github.com/benson-singapore/cineo-tv-os/releases/latest") else null
+        if (isNewerRelease(tag, current)) {
+            ReleaseUpdate(tag, requireNotNull(releaseApkDownloadUrl(tag)))
+        } else null
     } finally {
         connection.disconnect()
     }

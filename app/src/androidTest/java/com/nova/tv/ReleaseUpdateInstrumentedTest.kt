@@ -67,7 +67,7 @@ class ReleaseUpdateInstrumentedTest {
             compose.onNodeWithText("发现新版本 v9.9.9").assertExists()
             compose.onNodeWithTag("current-version-card").performSemanticsAction(SemanticsActions.RequestFocus)
             compose.onNodeWithTag("current-version-card").performKeyInput { keyDown(Key.DirectionDown); keyUp(Key.DirectionDown) }
-            compose.onNodeWithText("打开下载页面").assertIsFocused()
+            compose.onNodeWithText("下载正式 APK").assertIsFocused()
         }
     }
 
@@ -76,7 +76,14 @@ class ReleaseUpdateInstrumentedTest {
             val received = CountDownLatch(1)
             val server = serve("{\"tag_name\":\"$tag\"}", received)
             releaseEndpoint = "http://127.0.0.1:${server.localPort}/latest"
-            assertEquals(expected, checkRelease("0.1.2") != null)
+            val update = checkRelease("0.1.2")
+            assertEquals(expected, update != null)
+            if (expected) {
+                assertEquals(
+                    "https://github.com/benson-singapore/cineo-tv-os/releases/download/v9.9.9/CineoTV-v9.9.9.apk",
+                    update?.url
+                )
+            }
             assertTrue(received.await(2, TimeUnit.SECONDS))
         }
         val closedPort = ServerSocket(0).use { it.localPort }
@@ -84,28 +91,29 @@ class ReleaseUpdateInstrumentedTest {
         assertTrue(runCatching { checkRelease("0.1.2") }.isFailure)
     }
 
-    @Test fun dotAndDownloadPageAction() {
+    @Test fun dotAndDirectApkDownloadAction() {
         var opened = ""
+        val apkUrl = "https://github.com/benson-singapore/cineo-tv-os/releases/download/v9.9.9/CineoTV-v9.9.9.apk"
         compose.setContent {
             androidx.compose.foundation.layout.Column {
                 SettingsMenuItem("版本更新", selected = true, showDot = true) { }
-                AppVersionPage("0.1.2", "3", FocusRequester(), ReleaseUpdate("v9.9.9", "https://github.com/benson-singapore/cineo-tv-os/releases/latest"), false, false, { opened = it })
+                AppVersionPage("0.1.2", "3", FocusRequester(), ReleaseUpdate("v9.9.9", apkUrl), false, false, { opened = it })
             }
         }
         compose.onNodeWithTag("update-dot", useUnmergedTree = true).assertExists()
         compose.onNodeWithText("发现新版本 v9.9.9").assertExists()
-        compose.onNodeWithText("打开下载页面").performSemanticsAction(SemanticsActions.RequestFocus)
-        compose.onNodeWithText("打开下载页面").assertIsFocused()
-        compose.onNodeWithText("打开下载页面").performKeyInput { keyDown(Key.DirectionCenter); keyUp(Key.DirectionCenter) }
-        compose.runOnIdle { assertEquals("https://github.com/benson-singapore/cineo-tv-os/releases/latest", opened) }
+        compose.onNodeWithText("下载正式 APK").performSemanticsAction(SemanticsActions.RequestFocus)
+        compose.onNodeWithText("下载正式 APK").assertIsFocused()
+        compose.onNodeWithText("下载正式 APK").performKeyInput { keyDown(Key.DirectionCenter); keyUp(Key.DirectionCenter) }
+        compose.runOnIdle { assertEquals(apkUrl, opened) }
     }
 
     @Test fun missingBrowserShowsError() {
         compose.setContent {
-            AppVersionPage("0.1.2", "3", FocusRequester(), ReleaseUpdate("v9.9.9", "https://github.com/benson-singapore/cineo-tv-os/releases/latest"), false, false, { throw ActivityNotFoundException() })
+            AppVersionPage("0.1.2", "3", FocusRequester(), ReleaseUpdate("v9.9.9", "https://github.com/benson-singapore/cineo-tv-os/releases/download/v9.9.9/CineoTV-v9.9.9.apk"), false, false, { throw ActivityNotFoundException() })
         }
-        compose.onNodeWithText("打开下载页面").performClick()
-        compose.onNodeWithText("无法打开下载页面，请使用浏览器访问 GitHub 发布页").assertExists()
+        compose.onNodeWithText("下载正式 APK").performClick()
+        compose.onNodeWithText("无法打开 APK 下载链接，请稍后重试").assertExists()
     }
 
     @Test fun noUpdateAndFailedStateAreDistinct() {
@@ -127,12 +135,12 @@ class ReleaseUpdateInstrumentedTest {
         instrumentation.addMonitor(monitor)
         try {
             compose.setContent {
-                AppVersionPage("0.1.2", "3", FocusRequester(), ReleaseUpdate("v9.9.9", "https://github.com/benson-singapore/cineo-tv-os/releases/latest"), false, false)
+                AppVersionPage("0.1.2", "3", FocusRequester(), ReleaseUpdate("v9.9.9", "https://github.com/benson-singapore/cineo-tv-os/releases/download/v9.9.9/CineoTV-v9.9.9.apk"), false, false)
             }
-            compose.onNodeWithText("打开下载页面").performClick()
+            compose.onNodeWithText("下载正式 APK").performClick()
             compose.runOnIdle {
                 assertEquals(Intent.ACTION_VIEW, captured?.action)
-                assertEquals("https://github.com/benson-singapore/cineo-tv-os/releases/latest", captured?.dataString)
+                assertEquals("https://github.com/benson-singapore/cineo-tv-os/releases/download/v9.9.9/CineoTV-v9.9.9.apk", captured?.dataString)
             }
         } finally { instrumentation.removeMonitor(monitor) }
     }
