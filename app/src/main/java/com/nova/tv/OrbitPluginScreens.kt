@@ -52,9 +52,15 @@ import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.drawscope.Stroke
 import android.os.SystemClock
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.tv.material3.Text
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
@@ -862,7 +868,8 @@ internal fun OrbitPluginScreen(
                                         }
                                     }
                                 OrbitPosterCard(item.title, item.imageUrl, channel?.label.orEmpty(), modifier = posterModifier, aspectRatio = posterRatio,
-                                    metadata = orbitCoverMetadata(selected?.pluginId, item.raw.opt("content") as? String, item.raw.optString("itemKey"))) { historyOrigin = false; openVideo(item) }
+                                    metadata = orbitCardMetadata(selected?.pluginId, item.raw.opt("content") as? String, item.raw.optString("itemKey"), item.raw.optString("summary")),
+                                    previewUrl = orbitPreviewUrl(selected?.pluginId, item.raw.optString("itemKey"), item.raw)) { historyOrigin = false; openVideo(item) }
                             }
                             if (hasNextPage && (loadingMore || pageLoadFailed)) item(key = "orbit-page-status", span = { GridItemSpan(maxLineSpan) }) {
                                 if (pageLoadFailed) OrbitAction(if (loadingMore) "正在重试…" else "加载失败，重试", primary = true, modifier = Modifier.fillMaxWidth()) {
@@ -888,9 +895,17 @@ internal fun nextOrbitEpisode(episodes: List<OrbitEpisodeItem>, currentId: Strin
 internal fun OrbitPosterCard(
     title: String, image: String, subtitle: String, modifier: Modifier = Modifier,
     landscape: Boolean = false, enabled: Boolean = true, aspectRatio: Float = .75f,
-    metadata: OrbitCoverMetadata = OrbitCoverMetadata(null, null), onClick: () -> Unit
+    metadata: OrbitCoverMetadata = OrbitCoverMetadata(null, null), previewUrl: String? = null, onClick: () -> Unit
 ) {
     var focused by remember { mutableStateOf(false) }
+    // Start the preview only after focus settles, so fast D-pad scrolling does not start a player per item.
+    var previewing by remember { mutableStateOf(false) }
+    LaunchedEffect(focused, previewUrl) {
+        if (focused && previewUrl != null) {
+            delay(300)
+            previewing = true
+        } else previewing = false
+    }
     val shape = RoundedCornerShape(10.dp)
     Column(modifier.onFocusChanged { focused = it.isFocused }.clip(shape)
         .background(if (focused) Color(0xFF273545) else Color(0xFF151E29))
@@ -898,14 +913,48 @@ internal fun OrbitPosterCard(
         .clickable(enabled = enabled, onClick = onClick).padding(4.dp)) {
         Box(Modifier.fillMaxWidth().aspectRatio(if (landscape) 16f / 9f else aspectRatio).clip(RoundedCornerShape(7.dp))) {
             RemoteArtwork(image, title, Modifier.fillMaxSize())
+            if (previewing && previewUrl != null) OrbitPreviewVideo(previewUrl, Modifier.fillMaxSize())
             Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x99090D13)))))
-            metadata.rating?.let { OrbitMetadataBadge(it, Modifier.align(Alignment.TopStart).padding(6.dp)) }
-            metadata.episodes?.let { OrbitMetadataBadge(it, Modifier.align(Alignment.TopEnd).padding(6.dp)) }
+            Row(Modifier.align(Alignment.TopStart).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                metadata.rating?.let { OrbitMetadataBadge(it) }
+                metadata.views?.let { OrbitMetadataBadge(it) }
+                metadata.likes?.let { OrbitMetadataBadge(it) }
+            }
+            Row(Modifier.align(Alignment.TopEnd).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                metadata.episodes?.let { OrbitMetadataBadge(it) }
+                metadata.duration?.let { OrbitMetadataBadge(it) }
+            }
             Text(subtitle, Modifier.align(Alignment.BottomStart).padding(8.dp), color = OrbitMuted, fontSize = 11.sp, maxLines = 1)
         }
         Text(title, Modifier.padding(horizontal = 6.dp, vertical = 9.dp), color = if (focused) OrbitGold else Color.White,
             fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
     }
+}
+
+/** Muted, looping preview; released as soon as the card loses focus. */
+@Composable
+private fun OrbitPreviewVideo(url: String, modifier: Modifier = Modifier) {
+    val context = LocalContext.current
+    val player = remember(url) {
+        ExoPlayer.Builder(context).build().apply {
+            volume = 0f
+            repeatMode = Player.REPEAT_MODE_ONE
+            setMediaItem(MediaItem.fromUri(url))
+            prepare()
+            playWhenReady = true
+        }
+    }
+    DisposableEffect(player) { onDispose { player.release() } }
+    AndroidView(
+        factory = { viewContext ->
+            PlayerView(viewContext).apply {
+                useController = false
+                setShutterBackgroundColor(android.graphics.Color.TRANSPARENT)
+                this.player = player
+            }
+        },
+        modifier = modifier
+    )
 }
 
 @Composable
