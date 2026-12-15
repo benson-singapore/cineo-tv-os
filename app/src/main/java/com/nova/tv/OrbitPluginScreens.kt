@@ -918,12 +918,12 @@ internal fun OrbitPosterCard(
             Row(Modifier.align(Alignment.TopStart).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 metadata.rating?.let { OrbitMetadataBadge(it) }
                 metadata.views?.let { OrbitMetadataBadge(it) }
-                metadata.likes?.let { OrbitMetadataBadge(it) }
             }
             Row(Modifier.align(Alignment.TopEnd).padding(6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                metadata.likes?.let { OrbitMetadataBadge(it) }
                 metadata.episodes?.let { OrbitMetadataBadge(it) }
-                metadata.duration?.let { OrbitMetadataBadge(it) }
             }
+            metadata.duration?.let { OrbitMetadataBadge(it, Modifier.align(Alignment.BottomEnd).padding(6.dp)) }
             Text(subtitle, Modifier.align(Alignment.BottomStart).padding(8.dp), color = OrbitMuted, fontSize = 11.sp, maxLines = 1)
         }
         Text(title, Modifier.padding(horizontal = 6.dp, vertical = 9.dp), color = if (focused) OrbitGold else Color.White,
