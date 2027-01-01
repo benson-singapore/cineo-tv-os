@@ -875,6 +875,7 @@ private fun RemoteHomeHero(
                 loadedArtwork,
                 contentDescription = video.title,
                 modifier = Modifier.fillMaxSize(),
+                alignment = Alignment.TopCenter,
                 contentScale = ContentScale.Crop
             )
         } else {
