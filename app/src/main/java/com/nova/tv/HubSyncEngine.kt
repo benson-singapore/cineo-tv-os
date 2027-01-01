@@ -113,6 +113,14 @@ internal class HubSyncEngine(
 
     suspend fun syncNow(): SyncStatus = actions.pushThenPull()
 
+    suspend fun syncOnLaunch(): Unit = withContext(Dispatchers.IO) {
+        if (!bindingReady()) return@withContext
+        val binding = credentials.bindingInstance
+        pullAndApply(SyncTrigger.LAUNCH_PULL)
+        if (!bindingReady() || credentials.bindingInstance != binding) return@withContext
+        if (hasPendingPlaybackProgress()) pushOutbox(SyncTrigger.RETRY)
+    }
+
     suspend fun pushOutbox(trigger: SyncTrigger): SyncStatus {
         if (!credentials.isBound) return SyncStatus("未绑定")
         if (credentials.revoked) return SyncStatus("已解绑", "设备已解绑，请重新绑定")
@@ -122,15 +130,17 @@ internal class HubSyncEngine(
             requestPendingPush()
             return SyncStatus("推送中", "当前推送完成后继续处理待推记录")
         }
+        val currentJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
         var retryAfter: Long? = null
         val status = try {
             mutex.withLock { withContext(Dispatchers.IO) {
                 try {
                     check(requireBinding() == requestedBinding) { "绑定已变更" }
                     val held = pushPending(trigger)
-                    if (held > 0) return@withContext SyncStatus("推送部分完成", "已保留 $held 条身份不明确或存在关联冲突的待同步记录")
                     failureCount = 0
-                    retryJob?.cancel()
+                    database.writeSyncState(mapOf("progress_next_allowed_at" to "0"))
+                    retryJob?.takeIf { it != currentJob }?.cancel()
+                    if (held > 0) return@withContext SyncStatus("推送部分完成", "已保留 $held 条身份不明确或存在关联冲突的待同步记录")
                     SyncStatus("已推送", "待推送记录已发送")
                 } catch (_: UnresolvedWatchOutbox) {
                     SyncStatus("推送受阻", "旧观看记录的剧集身份不明确，待同步记录已保留")
@@ -329,6 +339,7 @@ internal class HubSyncEngine(
     }
 
     private fun scheduleRetry(retryAfterSeconds: Long?, item: SyncEnvelope? = null, requestedBinding: String = credentials.bindingInstance) {
+        if (credentials.bindingInstance != requestedBinding) return
         retryJob?.cancel()
         val delayMillis = nextRetryDelayMillis(retryAfterSeconds)
         retryJob = retryScope.launch {
@@ -342,9 +353,14 @@ internal class HubSyncEngine(
             if (!valid) return@launch
             delay(delayMillis)
             if (credentials.bindingInstance != requestedBinding) return@launch
-            if (item == null) pushOutbox(SyncTrigger.RETRY)
+            if (item == null || hasPendingPlaybackProgress()) pushOutbox(SyncTrigger.RETRY)
             else pushSingle(item, SyncTrigger.RETRY, requestedBinding)
         }
+    }
+
+    private fun hasPendingPlaybackProgress(): Boolean {
+        val baseline = database.readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
+        return database.readSyncOutbox(Int.MAX_VALUE, credentials.generation, baseline).any { it.entity == "progress" }
     }
 
     suspend fun deleteWatchRecord(record: WatchRecord): MacCmsRepository.WatchDeletion = mutex.withLock {
@@ -385,15 +401,28 @@ internal class HubSyncEngine(
         database.writeAppSettings(mapOf("progress_push_interval_seconds" to seconds.toString()))
     }
 
-    suspend fun syncProgressIfDue(key: String?) {
+    fun schedulePlaybackProgress(key: String?, immediate: Boolean = false) {
         if (key == null) return
-        if (!credentials.isBound || credentials.revoked) return
-        val requestedBinding = credentials.bindingInstance
+        val binding = credentials.bindingInstance
+        retryScope.launch {
+            try {
+                if (immediate) syncAfterPlaybackPause(key, binding)
+                else syncProgressIfDue(key, binding)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                android.util.Log.w("HubSync", "Playback progress sync failed: ${failure.javaClass.simpleName}")
+            }
+        }
+    }
+
+    private suspend fun syncProgressIfDue(key: String, requestedBinding: String) {
+        if (credentials.bindingInstance != requestedBinding || !bindingReady()) return
         val seconds = database.readAppSetting("progress_push_interval_seconds")?.toIntOrNull()
         val interval = progressIntervalMillis(seconds)
         val now = System.currentTimeMillis()
         val last = database.readSyncState("last_progress_upload_at").toLongOrNull() ?: 0L
-        val nextAllowedAt = database.readSyncState("progress_next_allowed_at").toLongOrNull() ?: 0L
+        val nextAllowedAt = progressNextAllowedAt()
         if (!progressPushAllowed(now, last, interval, nextAllowedAt)) return
         val baseline = database.readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
         val progress = partitionWatchOutbox(database.readSyncOutbox(Int.MAX_VALUE, credentials.generation, baseline))
@@ -401,19 +430,11 @@ internal class HubSyncEngine(
         val currentPosition = (progress.payload?.get("position_ms") as? Number)?.toLong() ?: progress.updatedAt
         val lastUploaded = database.readSyncState("last_uploaded_progress_value:${progress.key}").toLongOrNull()
         if (!progressChanged(lastUploaded, currentPosition)) return
-        val valid = mutex.withLock {
-            if (!bindingReady() || credentials.bindingInstance != requestedBinding) false
-            else { database.writeSyncState(mapOf("last_progress_upload_at" to now.toString())); true }
-        }
-        if (!valid) return
-        val result = pushSingle(progress, SyncTrigger.AUTO_PROGRESS, requestedBinding)
-        if (result) mutex.withLock {
-            if (bindingReady() && credentials.bindingInstance == requestedBinding) {
-                database.writeSyncState(mapOf("progress_next_allowed_at" to "0",
-                    "last_uploaded_progress_value:${progress.key}" to currentPosition.toString()))
-            }
-        }
+        pushSingle(progress, SyncTrigger.AUTO_PROGRESS, requestedBinding)
     }
+
+    private fun progressNextAllowedAt(): Long =
+        database.readSyncState("progress_next_allowed_at").toLongOrNull() ?: 0L
 
     private suspend fun pushSingle(item: SyncEnvelope, trigger: SyncTrigger, requestedBinding: String = credentials.bindingInstance): Boolean {
         if (!hasTrustedWatchIdentity(item)) return false
@@ -429,11 +450,26 @@ internal class HubSyncEngine(
                 val queued = database.readSyncOutbox(Int.MAX_VALUE, credentials.generation, baseline)
                 if (partitionWatchOutbox(queued + item).first.none { it === item }) return@withContext false
                 if (database.readSyncOutboxItem(item.entity, item.key) != item) return@withContext false
+                if (item.entity == "progress") {
+                    val now = System.currentTimeMillis()
+                    if (now < progressNextAllowedAt()) return@withContext false
+                    database.writeSyncState(mapOf("last_progress_upload_at" to now.toString()))
+                }
                 val reply = api.push(listOf(item), trigger)
                 requireSuccess(reply)
-                if (confirmedSyncCounts(reply.envelope.data, listOf(item)) == null) return@withContext false
+                if (confirmedSyncCounts(reply.envelope.data, listOf(item)) == null) {
+                    if (item.entity == "progress") {
+                        failureCount++
+                        scheduleRetry(null, requestedBinding = requestedBinding)
+                    }
+                    return@withContext false
+                }
                 repository.recordConfirmedWatch(acceptedWatchEnvelopes(reply.envelope.data, listOf(item)))
                 database.removeSyncOutbox(listOf(item))
+                if (item.entity == "progress") {
+                    val position = (item.payload?.get("position_ms") as? Number)?.toLong() ?: item.updatedAt
+                    database.writeSyncState(mapOf("last_uploaded_progress_value:${item.key}" to position.toString()))
+                }
                 true
             } }
         } catch (failure: HubApiException) {
@@ -447,14 +483,14 @@ internal class HubSyncEngine(
             } else {
                 val retryAfter = (failure.failure as? HubFailure.Api)?.retryAfterSeconds
                 failureCount++
-                if (item.entity != "progress") scheduleRetry(retryAfter, item, requestedBinding)
+                scheduleRetry(retryAfter, item.takeUnless { it.entity == "progress" }, requestedBinding)
             }
             false
         } catch (cancelled: kotlinx.coroutines.CancellationException) {
             throw cancelled
         } catch (_: Exception) {
             failureCount++
-            if (item.entity != "progress") scheduleRetry(null, item, requestedBinding)
+            scheduleRetry(null, item.takeUnless { it.entity == "progress" }, requestedBinding)
             false
         } finally {
             isSyncing.set(false)
@@ -498,24 +534,14 @@ internal class HubSyncEngine(
         }
     } }
 
-    suspend fun syncAfterPlaybackPause(key: String?) = pushLatestProgress(key)
-
-    suspend fun syncAfterPlaybackExit(key: String?) = pushLatestProgress(key)
-
-    private suspend fun pushLatestProgress(key: String?) {
+    suspend fun syncAfterPlaybackPause(key: String?, requestedBinding: String = credentials.bindingInstance) {
         if (key == null) return
-        if (!credentials.isBound || credentials.revoked) return
-        val requestedBinding = credentials.bindingInstance
+        if (credentials.bindingInstance != requestedBinding || !bindingReady()) return
+        if (System.currentTimeMillis() < progressNextAllowedAt()) return
         val baselineAt = database.readSyncState("baseline_at", "0").toLongOrNull() ?: 0L
         val progress = partitionWatchOutbox(database.readSyncOutbox(Int.MAX_VALUE, credentials.generation, baselineAt))
             .first.firstOrNull { it.entity == "progress" && it.key == key } ?: return
-        val position = (progress.payload?.get("position_ms") as? Number)?.toLong() ?: progress.updatedAt
-        if (pushSingle(progress, SyncTrigger.AUTO_PROGRESS, requestedBinding)) mutex.withLock {
-            if (bindingReady() && credentials.bindingInstance == requestedBinding) {
-                database.writeSyncState(mapOf("last_progress_upload_at" to System.currentTimeMillis().toString(),
-                    "last_uploaded_progress_value:${progress.key}" to position.toString()))
-            }
-        }
+        pushSingle(progress, SyncTrigger.AUTO_PROGRESS, requestedBinding)
     }
 
     private suspend fun pushPending(trigger: SyncTrigger): Int {

@@ -102,7 +102,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent { NovaHome(videoRepository, tmdbSettings, hubSyncEngine, orbitRepository, lifecycle, onExit = { finish() }) }
-        lifecycleScope.launch { hubSyncEngine.pullAndApply(SyncTrigger.LAUNCH_PULL) }
+        lifecycleScope.launch { hubSyncEngine.syncOnLaunch() }
     }
 
     override fun onResume() { super.onResume() }
@@ -377,7 +377,8 @@ private fun NovaHome(
             hadPlayback = false
             if (orbitPlayback == null) {
                 val key = currentProgressKey
-                playbackScope.launch { hubSyncEngine.syncAfterPlaybackExit(key) }
+                currentProgressKey = null
+                hubSyncEngine.schedulePlaybackProgress(key, immediate = true)
             }
             orbitPlayback = null
             orbitSession = null
@@ -682,7 +683,7 @@ private fun NovaHome(
                     if (orbitPlayback == null) {
                         val key = currentProgressKey
                         currentProgressKey = null
-                        playbackScope.launch { hubSyncEngine.syncAfterPlaybackExit(key) }
+                        hubSyncEngine.schedulePlaybackProgress(key, immediate = true)
                     }
                     closePlayback()
                     orbitSession = null
@@ -708,13 +709,13 @@ private fun NovaHome(
                         val key = videoRepository.playbackProgressSyncKey(playingVideo, playingLine, playingEpisode)
                         currentProgressKey = key
                         videoRepository.saveWatchProgress(playingVideo, playingLine, playingEpisode, position, duration)
-                        playbackScope.launch { hubSyncEngine.syncProgressIfDue(key) }
+                        hubSyncEngine.schedulePlaybackProgress(key)
                     }
                 },
                 onPause = {
                     if (orbitPlayback == null) {
                         val key = videoRepository.playbackProgressSyncKey(playingVideo, playingLine, playingEpisode)
-                        playbackScope.launch { hubSyncEngine.syncAfterPlaybackPause(key) }
+                        hubSyncEngine.schedulePlaybackProgress(key, immediate = true)
                     }
                 }
             )
