@@ -1,6 +1,7 @@
 package com.nova.tv
 
 import android.os.Bundle
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -91,6 +92,11 @@ private val movies = listOf(
 )
 
 class MainActivity : ComponentActivity() {
+    internal var playbackKeyHandler: ((AndroidKeyEvent) -> Boolean)? = null
+
+    override fun dispatchKeyEvent(event: AndroidKeyEvent): Boolean =
+        playbackKeyHandler?.invoke(event) == true || super.dispatchKeyEvent(event)
+
     private val videoRepository by lazy { MacCmsRepository(applicationContext) }
     private val tmdbSettings by lazy { TmdbSettingsStore(applicationContext) }
     private val hubSyncEngine by lazy { HubSyncEngine(applicationContext, videoRepository, tmdbSettings, orbitRepository) }

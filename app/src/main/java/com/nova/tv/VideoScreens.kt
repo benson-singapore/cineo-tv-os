@@ -1,9 +1,11 @@
 package com.nova.tv
 
 import android.app.Activity
+import android.content.ContextWrapper
 import android.content.Intent
 import android.net.Uri
 import android.graphics.BitmapFactory
+import android.view.KeyEvent as AndroidKeyEvent
 import androidx.activity.compose.BackHandler
 import android.view.WindowManager
 import androidx.compose.foundation.Image
@@ -3133,7 +3135,24 @@ private fun PlayerSurface(
     var showEpisodePanel by remember { mutableStateOf(false) }
     var showSeasonPicker by remember { mutableStateOf(false) }
     var showSourceSearch by remember { mutableStateOf(false) }
-    var playerView by remember { mutableStateOf<PlayerView?>(null) }
+    var playerView by remember { mutableStateOf<EpisodeAwarePlayerView?>(null) }
+    val activity = remember(context) {
+        generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<MainActivity>().firstOrNull()
+    }
+    val playbackKeysEnabled by rememberUpdatedState(!showEpisodePanel && !showSeasonPicker && !showSourceSearch)
+    DisposableEffect(activity) {
+        // The Activity still gets remote events when a hidden Media3 control loses focus.
+        val handler: (AndroidKeyEvent) -> Boolean = { event ->
+            playerView?.handlePlaybackKey(event, playbackKeysEnabled) == true
+        }
+        activity?.playbackKeyHandler = handler
+        onDispose {
+            activity?.let { host ->
+                if (host.playbackKeyHandler === handler) host.playbackKeyHandler = null
+            }
+        }
+    }
     var playbackSpeed by remember(player) { mutableFloatStateOf(1f) }
     // 红果 resolutions for this episode, loaded per episode; the viewer can switch them in the panel.
     val isHuangguoUrl = url.startsWith("huangguo:")
@@ -3201,7 +3220,6 @@ private fun PlayerSurface(
     val seasonModalCloseFocusRequester = remember { FocusRequester() }
     val selectedSpeedFocusRequester = remember { FocusRequester() }
     val closePanelFocusRequester = remember { FocusRequester() }
-    val showPanelState = rememberUpdatedState(showEpisodePanel)
     val openPanelCallback = rememberUpdatedState<() -> Unit>({
         selectedSeasonId = currentSeasonId
         showEpisodePanel = true
@@ -3330,12 +3348,6 @@ private fun PlayerSurface(
         }
     }
 
-    LaunchedEffect(showEpisodePanel, currentEpisodeIndex, selectedSeasonId, displayedEpisodes.size) {
-        if (showEpisodePanel) {
-            val targetIndex = displayedCurrentEpisodeIndex.takeIf { it >= 0 } ?: 0
-            if (displayedEpisodes.isNotEmpty()) episodeListState.scrollToItem((targetIndex - 3).coerceAtLeast(0))
-        }
-    }
     // After a retry the button that had focus is gone: hand focus to a control that is on screen.
     // Several resolutions: the selected one. A single one: "切换视频来源", which is always shown.
     LaunchedEffect(huangguoQualityStatus, huangguoQualityAttempt) {
@@ -3358,10 +3370,15 @@ private fun PlayerSurface(
         }
         runCatching { target.requestFocus() }
     }
-    LaunchedEffect(showEpisodePanel, currentEpisodeIndex, playerView) {
+    LaunchedEffect(showEpisodePanel, currentEpisodeIndex, selectedSeasonId, displayedEpisodes.size, playerView) {
+        if (showSeasonPicker || showSourceSearch) return@LaunchedEffect
         if (showEpisodePanel) {
             playerView?.hideController()
-            runCatching { currentEpisodeFocusRequester.requestFocus() }
+            val targetIndex = displayedCurrentEpisodeIndex.coerceAtLeast(0)
+            if (displayedEpisodes.isNotEmpty()) episodeListState.scrollToItem((targetIndex - 3).coerceAtLeast(0))
+            withFrameNanos { }
+            val focused = runCatching { currentEpisodeFocusRequester.requestFocus() }.getOrDefault(false)
+            if (!focused) runCatching { selectedSpeedFocusRequester.requestFocus() }
         } else {
             playerView?.requestFocus()
         }
@@ -3499,6 +3516,7 @@ private fun PlayerSurface(
             modifier = Modifier.fillMaxSize(),
             factory = { viewContext ->
                 EpisodeAwarePlayerView(viewContext).apply {
+                    remoteKeysEnabled = { playbackKeysEnabled }
                     useController = true
                     controllerAutoShow = false
                     controllerHideOnTouch = false
@@ -3509,7 +3527,7 @@ private fun PlayerSurface(
                     this.player = player
                     setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
                     onDownPressed = {
-                        if (!showPanelState.value) {
+                        if (playbackKeysEnabled) {
                             openPanelCallback.value()
                             true
                         } else false
@@ -3519,13 +3537,7 @@ private fun PlayerSurface(
             },
             update = { view ->
                 view.player = player
-                (view as? EpisodeAwarePlayerView)?.onDownPressed = {
-                    if (!showPanelState.value) {
-                        openPanelCallback.value()
-                        true
-                    } else false
-                }
-                (view as EpisodeAwarePlayerView).apply {
+                view.apply {
                     previousEnabled = canGoPrevious && !orbitActionLoading
                     nextEnabled = canGoNext && !orbitActionLoading
                     onPreviousPressed = { previousCallback.value() }
@@ -3897,7 +3909,7 @@ internal class EpisodeAwarePlayerView(context: android.content.Context) : Player
     var nextEnabled = false
     var onPreviousPressed: (() -> Unit)? = null
     var onNextPressed: (() -> Unit)? = null
-    private var consumedKey: Int? = null
+    private val consumedKeys = mutableSetOf<Int>()
     fun configureEpisodeButtons() {
         setShowPreviousButton(true); setShowNextButton(true)
         findViewById<android.view.View>(androidx.media3.ui.R.id.exo_prev)?.apply {
@@ -3912,6 +3924,7 @@ internal class EpisodeAwarePlayerView(context: android.content.Context) : Player
         }
     }
     var onDownPressed: (() -> Boolean)? = null
+    var remoteKeysEnabled: () -> Boolean = { true }
     private var touchStartY = Float.NaN
     private var seekingKey: Int? = null
 
@@ -3930,30 +3943,46 @@ internal class EpisodeAwarePlayerView(context: android.content.Context) : Player
         return super.onInterceptTouchEvent(event)
     }
 
-    override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
-        if (event.action == android.view.KeyEvent.ACTION_UP && consumedKey == event.keyCode) {
-            consumedKey = null
-            return true
+    internal fun handlePlaybackKey(event: AndroidKeyEvent, enabled: Boolean): Boolean {
+        val key = event.keyCode
+        if (event.action == AndroidKeyEvent.ACTION_UP) return consumedKeys.remove(key)
+        if (event.action != AndroidKeyEvent.ACTION_DOWN) return false
+        if (event.repeatCount > 0) return key in consumedKeys
+        consumedKeys.remove(key)
+        if (!enabled) return false
+
+        val controlsVisible = isControllerFullyVisible
+        when (key) {
+            AndroidKeyEvent.KEYCODE_DPAD_CENTER, AndroidKeyEvent.KEYCODE_ENTER, AndroidKeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                val focusedView = findFocus()
+                if (controlsVisible && focusedView != null && focusedView !== this &&
+                    focusedView.isEnabled && focusedView.isClickable &&
+                    focusedView.id != androidx.media3.ui.R.id.exo_progress &&
+                    focusedView.id != androidx.media3.ui.R.id.exo_play_pause
+                ) return false
+                val currentPlayer = player ?: return false
+                if (!hasFocus()) requestFocus()
+                if (currentPlayer.playWhenReady) currentPlayer.pause() else currentPlayer.play()
+            }
+            AndroidKeyEvent.KEYCODE_DPAD_UP, AndroidKeyEvent.KEYCODE_DPAD_DOWN -> {
+                if (controlsVisible && hasFocus() && key == AndroidKeyEvent.KEYCODE_DPAD_UP) return false
+                val openedPanel = controlsVisible && key == AndroidKeyEvent.KEYCODE_DPAD_DOWN && onDownPressed?.invoke() == true
+                if (!openedPanel) {
+                    if (!hasFocus()) requestFocus()
+                    showController()
+                    post { configureEpisodeButtons() }
+                }
+            }
+            else -> return false
         }
-        if (event.action == android.view.KeyEvent.ACTION_DOWN) {
-            if (consumedKey == event.keyCode) return true
-            if (event.repeatCount == 0 && !isControllerFullyVisible &&
-                event.keyCode in setOf(android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER, android.view.KeyEvent.KEYCODE_NUMPAD_ENTER)) {
-                player?.let { if (it.playWhenReady) it.pause() else it.play() }
-                consumedKey = event.keyCode
-                return true
-            }
-            if (event.repeatCount == 0 && !isControllerFullyVisible && event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP) {
-                showController()
-                post { configureEpisodeButtons() }
-                consumedKey = event.keyCode
-                return true
-            }
-            if (event.repeatCount == 0 && event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN && onDownPressed?.invoke() == true) {
-                consumedKey = event.keyCode
-                return true
-            }
-        }
+        consumedKeys.add(key)
+        return true
+    }
+
+    override fun dispatchKeyEvent(event: AndroidKeyEvent): Boolean {
+        val enabled = remoteKeysEnabled()
+        if (handlePlaybackKey(event, enabled)) return true
+        if (!enabled) return false
         if (event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT ||
             event.keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT
         ) {
